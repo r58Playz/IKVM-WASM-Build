@@ -1,0 +1,2465 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f7c15287b..02806d7ec 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -390,6 +390,8 @@ set_option(SDL_CLANG_TIDY          "Run clang-tidy static analysis" OFF)
+ 
+ if(EMSCRIPTEN)
+   option_string(SDL_EMSCRIPTEN_PERSISTENT_PATH  "Path to mount Emscripten IDBFS at startup or '' to disable" "")
++  # ikvm-wasm: SDL's OpenGL and Vulkan on mesa-wink (Mesa on WebGPU) instead of WebGL: wink's include directory.
++  option_string(SDL_EMSCRIPTEN_WINK_INCLUDE_DIR "mesa-wink include directory (wink.h): GL and Vulkan through wink, not WebGL" "")
+ endif()
+ 
+ set(SDL_VENDOR_INFO "" CACHE STRING "Vendor name and/or version to add to SDL_REVISION")
+@@ -1666,6 +1668,12 @@ elseif(EMSCRIPTEN)
+   )
+   set(HAVE_SDL_MAIN_CALLBACKS TRUE)
+ 
++  # ikvm-wasm: the queue DOM events reach SDL's thread through
++  sdl_glob_sources(
++    "${SDL3_SOURCE_DIR}/src/core/emscripten/*.c"
++    "${SDL3_SOURCE_DIR}/src/core/emscripten/*.h"
++  )
++
+   sdl_glob_sources(
+     "${SDL3_SOURCE_DIR}/src/misc/emscripten/*.c"
+     "${SDL3_SOURCE_DIR}/src/misc/emscripten/*.h"
+@@ -1760,8 +1768,20 @@ elseif(EMSCRIPTEN)
+     )
+     set(HAVE_SDL_VIDEO TRUE)
+ 
+-    #enable gles
+-    if(SDL_OPENGLES)
++    if(NOT SDL_EMSCRIPTEN_WINK_INCLUDE_DIR STREQUAL "")
++      # ikvm-wasm: desktop GL and GLES contexts, and Vulkan, all from mesa-wink; no WebGL
++      if(NOT EXISTS "${SDL_EMSCRIPTEN_WINK_INCLUDE_DIR}/wink.h")
++        message(FATAL_ERROR "SDL_EMSCRIPTEN_WINK_INCLUDE_DIR has no wink.h: ${SDL_EMSCRIPTEN_WINK_INCLUDE_DIR}")
++      endif()
++      set(SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK 1)
++      set(HAVE_OPENGL TRUE)
++      set(SDL_VIDEO_OPENGL 1)
++      set(HAVE_OPENGLES TRUE)
++      set(SDL_VIDEO_OPENGL_ES2 1)
++      set(HAVE_VULKAN TRUE)
++      sdl_include_directories(PRIVATE SYSTEM "${SDL_EMSCRIPTEN_WINK_INCLUDE_DIR}")
++    elseif(SDL_OPENGLES)
++      #enable gles
+       set(HAVE_OPENGLES TRUE)
+       set(SDL_VIDEO_OPENGL_ES2 1)
+       set(SDL_VIDEO_RENDER_OGL_ES2 1)
+diff --git a/include/build_config/SDL_build_config.h.cmake b/include/build_config/SDL_build_config.h.cmake
+index d7bb97bb8..958f4e8df 100644
+--- a/include/build_config/SDL_build_config.h.cmake
++++ b/include/build_config/SDL_build_config.h.cmake
+@@ -402,6 +402,7 @@
+ #cmakedefine SDL_VIDEO_DRIVER_COCOA 1
+ #cmakedefine SDL_VIDEO_DRIVER_DUMMY 1
+ #cmakedefine SDL_VIDEO_DRIVER_EMSCRIPTEN 1
++#cmakedefine SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK 1
+ #cmakedefine SDL_VIDEO_DRIVER_HAIKU 1
+ #cmakedefine SDL_VIDEO_DRIVER_KMSDRM 1
+ #cmakedefine SDL_VIDEO_DRIVER_KMSDRM_DYNAMIC @SDL_VIDEO_DRIVER_KMSDRM_DYNAMIC@
+diff --git a/src/events/SDL_events.c b/src/events/SDL_events.c
+index 06f1053cf..1f0d73c6a 100644
+--- a/src/events/SDL_events.c
++++ b/src/events/SDL_events.c
+@@ -22,6 +22,9 @@
+ 
+ // General event handling code for SDL
+ 
++#ifdef SDL_PLATFORM_EMSCRIPTEN
++#include "../core/emscripten/SDL_emscriptentask.h"
++#endif
+ #include "SDL_events_c.h"
+ #include "SDL_eventwatch_c.h"
+ #include "SDL_windowevents_c.h"
+@@ -1508,6 +1511,11 @@ static void SDL_PumpEventsInternal(bool push_sentinel)
+     // Run any pending main thread callbacks
+     SDL_RunMainThreadCallbacks();
+ 
++#ifdef SDL_PLATFORM_EMSCRIPTEN
++    // ikvm-wasm: DOM events captured on the main browser thread, replayed here (see SDL_emscriptentask.h)
++    SDL_Emscripten_PumpTasks();
++#endif
++
+ #ifdef SDL_USE_LIBDBUS
+     // DBus event processing is independent of the video subsystem
+     SDL_DBus_PumpEvents();
+diff --git a/src/joystick/emscripten/SDL_sysjoystick.c b/src/joystick/emscripten/SDL_sysjoystick.c
+index 6e51cb65c..90719d8e3 100644
+--- a/src/joystick/emscripten/SDL_sysjoystick.c
++++ b/src/joystick/emscripten/SDL_sysjoystick.c
+@@ -28,6 +28,7 @@
+ #include "SDL_sysjoystick_c.h"
+ #include "../SDL_joystick_c.h"
+ #include "../usb_ids.h"
++#include "../../core/emscripten/SDL_emscriptentask.h"
+ 
+ static SDL_joylist_item *JoystickByIndex(int index);
+ 
+@@ -439,8 +440,32 @@ static void EMSCRIPTEN_JoystickQuit(void)
+ 
+     numjoysticks = 0;
+ 
+-    emscripten_set_gamepadconnected_callback(NULL, 0, NULL);
+-    emscripten_set_gamepaddisconnected_callback(NULL, 0, NULL);
++    emscripten_set_gamepadconnected_callback_on_thread(NULL, 0, NULL, EM_CALLBACK_THREAD_CONTEXT_MAIN_RUNTIME_THREAD);
++    emscripten_set_gamepaddisconnected_callback_on_thread(NULL, 0, NULL, EM_CALLBACK_THREAD_CONTEXT_MAIN_RUNTIME_THREAD);
++}
++
++/* ikvm-wasm: gamepad hotplug arrives on the main browser thread and is replayed on SDL's thread, which may never
++ * return to the JavaScript event loop to receive it the way emscripten would proxy it. */
++static void Emscripten_JoyStickConnected_Run(SDL_EmscriptenTask *task)
++{
++    Emscripten_JoyStickConnected(task->type, (const EmscriptenGamepadEvent *)SDL_EMSCRIPTEN_TASK_PAYLOAD(task), NULL);
++}
++
++static void Emscripten_JoyStickDisconnected_Run(SDL_EmscriptenTask *task)
++{
++    Emscripten_JoyStickDisconnected(task->type, (const EmscriptenGamepadEvent *)SDL_EMSCRIPTEN_TASK_PAYLOAD(task), NULL);
++}
++
++static EM_BOOL Emscripten_JoyStickConnected_Post(int eventType, const EmscriptenGamepadEvent *gamepadEvent, void *userData)
++{
++    SDL_Emscripten_Post(Emscripten_JoyStickConnected_Run, NULL, eventType, gamepadEvent, sizeof(*gamepadEvent));
++    return 1;
++}
++
++static EM_BOOL Emscripten_JoyStickDisconnected_Post(int eventType, const EmscriptenGamepadEvent *gamepadEvent, void *userData)
++{
++    SDL_Emscripten_Post(Emscripten_JoyStickDisconnected_Run, NULL, eventType, gamepadEvent, sizeof(*gamepadEvent));
++    return 1;
+ }
+ 
+ // Function to scan the system for joysticks.
+@@ -472,18 +497,20 @@ static bool EMSCRIPTEN_JoystickInit(void)
+         }
+     }
+ 
+-    rc = emscripten_set_gamepadconnected_callback(NULL,
+-                                                  0,
+-                                                  Emscripten_JoyStickConnected);
++    rc = emscripten_set_gamepadconnected_callback_on_thread(NULL,
++                                                            0,
++                                                            Emscripten_JoyStickConnected_Post,
++                                                            EM_CALLBACK_THREAD_CONTEXT_MAIN_RUNTIME_THREAD);
+ 
+     if (rc != EMSCRIPTEN_RESULT_SUCCESS) {
+         EMSCRIPTEN_JoystickQuit();
+         return SDL_SetError("Could not set gamepad connect callback");
+     }
+ 
+-    rc = emscripten_set_gamepaddisconnected_callback(NULL,
+-                                                         0,
+-                                                         Emscripten_JoyStickDisconnected);
++    rc = emscripten_set_gamepaddisconnected_callback_on_thread(NULL,
++                                                               0,
++                                                               Emscripten_JoyStickDisconnected_Post,
++                                                               EM_CALLBACK_THREAD_CONTEXT_MAIN_RUNTIME_THREAD);
+     if (rc != EMSCRIPTEN_RESULT_SUCCESS) {
+         EMSCRIPTEN_JoystickQuit();
+         return SDL_SetError("Could not set gamepad disconnect callback");
+diff --git a/src/misc/emscripten/SDL_sysurl.c b/src/misc/emscripten/SDL_sysurl.c
+index 7dd4262c7..b4df7b0e9 100644
+--- a/src/misc/emscripten/SDL_sysurl.c
++++ b/src/misc/emscripten/SDL_sysurl.c
+@@ -28,6 +28,7 @@ EM_JS_DEPS(sdlsysurl, "$UTF8ToString");
+ 
+ bool SDL_SYS_OpenURL(const char *url)
+ {
+-    EM_ASM(window.open(UTF8ToString($0), "_blank"), url);
++    // ikvm-wasm: the caller may be a worker, which has no window.
++    MAIN_THREAD_EM_ASM(window.open(UTF8ToString($0), "_blank"), url);
+     return true;
+ }
+diff --git a/src/sensor/emscripten/SDL_emscriptensensor.c b/src/sensor/emscripten/SDL_emscriptensensor.c
+index a48a0357e..ec765a5df 100644
+--- a/src/sensor/emscripten/SDL_emscriptensensor.c
++++ b/src/sensor/emscripten/SDL_emscriptensensor.c
+@@ -25,6 +25,7 @@
+ #include "../SDL_syssensor.h"
+ #include "SDL_emscriptensensor.h"
+ #include <emscripten/html5.h>
++#include "../../core/emscripten/SDL_emscriptentask.h"
+ 
+ #define EMSCRIPTEN_SENSOR_COUNT 2
+ 
+@@ -75,9 +76,21 @@ static EM_BOOL SDL_EMSCRIPTEN_SensorCallback(int event_type, const EmscriptenDev
+     return true;
+ }
+ 
++// ikvm-wasm: devicemotion arrives on the main browser thread and is replayed on SDL's thread.
++static void SDL_EMSCRIPTEN_SensorCallback_Run(SDL_EmscriptenTask *task)
++{
++    SDL_EMSCRIPTEN_SensorCallback(task->type, (const EmscriptenDeviceMotionEvent *)SDL_EMSCRIPTEN_TASK_PAYLOAD(task), NULL);
++}
++
++static EM_BOOL SDL_EMSCRIPTEN_SensorCallback_Post(int event_type, const EmscriptenDeviceMotionEvent *event, void *user_data)
++{
++    SDL_Emscripten_Post(SDL_EMSCRIPTEN_SensorCallback_Run, NULL, event_type, event, sizeof(*event));
++    return true;
++}
++
+ static bool SDL_EMSCRIPTEN_SensorInit(void)
+ {
+-    emscripten_set_devicemotion_callback((void *)0, false, &SDL_EMSCRIPTEN_SensorCallback);
++    emscripten_set_devicemotion_callback_on_thread((void *)0, false, &SDL_EMSCRIPTEN_SensorCallback_Post, EM_CALLBACK_THREAD_CONTEXT_MAIN_RUNTIME_THREAD);
+ 
+     SDL_sensors[0].type = SDL_SENSOR_ACCEL;
+     SDL_sensors[0].instance_id = SDL_GetNextObjectID();
+diff --git a/src/timer/SDL_timer.c b/src/timer/SDL_timer.c
+index 5fc4573d3..61f4f3ed6 100644
+--- a/src/timer/SDL_timer.c
++++ b/src/timer/SDL_timer.c
+@@ -25,7 +25,8 @@
+ 
+ // #define DEBUG_TIMERS
+ 
+-#if !defined(SDL_PLATFORM_EMSCRIPTEN)
++// ikvm-wasm: with threads, the timer thread; emscripten_set_timeout would need the calling thread to return to its event loop.
++#if !defined(SDL_PLATFORM_EMSCRIPTEN) || defined(__EMSCRIPTEN_PTHREADS__)
+ 
+ typedef struct SDL_Timer
+ {
+diff --git a/src/video/emscripten/SDL_emscriptenevents.c b/src/video/emscripten/SDL_emscriptenevents.c
+index 39a5ac611..594b318d1 100644
+--- a/src/video/emscripten/SDL_emscriptenevents.c
++++ b/src/video/emscripten/SDL_emscriptenevents.c
+@@ -33,6 +33,17 @@
+ 
+ #include "SDL_emscriptenevents.h"
+ #include "SDL_emscriptenvideo.h"
++#include "../../core/emscripten/SDL_emscriptentask.h"
++
++/* ikvm-wasm: every DOM event is captured on the main browser thread and replayed on SDL's thread.
++ *
++ * The thread that calls SDL may never return to the JavaScript event loop, so nothing here may be delivered
++ * through that thread's pthread mailbox (emscripten's EM_CALLBACK_THREAD_CONTEXT_CALLING_THREAD). The HTML5
++ * callbacks are registered for the main runtime thread instead, where a trampoline copies the event into a task
++ * (SDL_emscriptentask.h) and returns the preventDefault verdict; the original handler runs on SDL's thread when
++ * it pumps events. The custom pointer, drop and lock-key listeners post tasks the same way. SDL's keyboard, mouse
++ * and window state is unlocked, so none of it is touched on the main browser thread. */
++#define EMSCRIPTEN_MAIN_THREAD EM_CALLBACK_THREAD_CONTEXT_MAIN_RUNTIME_THREAD
+ 
+ /*
+ Emscripten PK code to scancode
+@@ -260,6 +271,19 @@ static SDL_Scancode Emscripten_MapScanCode(const char *code)
+     return SDL_SCANCODE_UNKNOWN;
+ }
+ 
++// A trampoline for handler `fn` taking `EventT`: posts the event and returns `verdict` on the main browser thread.
++#define EMSCRIPTEN_DEFINE_TRAMPOLINE(fn, EventT, verdict)                                                  \
++    static EM_BOOL fn(int eventType, const EventT *event, void *userData);                                  \
++    static void fn##_Run(SDL_EmscriptenTask *task)                                                          \
++    {                                                                                                       \
++        fn(task->type, task->size ? (const EventT *)SDL_EMSCRIPTEN_TASK_PAYLOAD(task) : NULL, task->userdata); \
++    }                                                                                                       \
++    static __attribute__((unused)) EM_BOOL fn##_Post(int eventType, const EventT *event, void *userData)    \
++    {                                                                                                       \
++        SDL_Emscripten_Post(fn##_Run, userData, eventType, event, event ? sizeof(EventT) : 0);              \
++        return (verdict);                                                                                   \
++    }
++
+ static SDL_Window *Emscripten_GetFocusedWindow(SDL_VideoDevice *device)
+ {
+     SDL_Window *window;
+@@ -320,6 +344,34 @@ static EM_BOOL Emscripten_HandlePointerLockChangeGlobal(int eventType, const Ems
+     return prevent_default;
+ }
+ 
++EMSCRIPTEN_DEFINE_TRAMPOLINE(Emscripten_HandlePointerLockChangeGlobal_Task, EmscriptenPointerlockChangeEvent, EM_FALSE)
++
++static EM_BOOL Emscripten_HandlePointerLockChangeGlobal_Task(int eventType, const EmscriptenPointerlockChangeEvent *changeEvent, void *userData)
++{
++    return Emscripten_HandlePointerLockChangeGlobal(eventType, changeEvent, userData);
++}
++
++// Main browser thread: hold Escape for the page while the pointer is locked (so it doesn't drop fullscreen too).
++static EM_BOOL Emscripten_HandlePointerLockChangeMain(int eventType, const EmscriptenPointerlockChangeEvent *changeEvent, void *userData)
++{
++    EM_ASM({
++        if (navigator.keyboard && navigator.keyboard.lock) {
++            try {
++                if ($0) {
++                    var p = navigator.keyboard.lock(['Escape']);
++                    if (p && p.catch) {
++                        p.catch(function() {});
++                    }
++                } else {
++                    navigator.keyboard.unlock();
++                }
++            } catch (e) {
++            }
++        }
++    }, changeEvent->isActive);
++    return Emscripten_HandlePointerLockChangeGlobal_Task_Post(eventType, changeEvent, userData);
++}
++
+ static EM_BOOL Emscripten_HandleWheel(int eventType, const EmscriptenWheelEvent *wheelEvent, void *userData)
+ {
+     SDL_WindowData *window_data = userData;
+@@ -346,6 +398,8 @@ static EM_BOOL Emscripten_HandleWheel(int eventType, const EmscriptenWheelEvent
+     return SDL_EventEnabled(SDL_EVENT_MOUSE_WHEEL);
+ }
+ 
++EMSCRIPTEN_DEFINE_TRAMPOLINE(Emscripten_HandleWheel, EmscriptenWheelEvent, SDL_EventEnabled(SDL_EVENT_MOUSE_WHEEL))
++
+ static EM_BOOL Emscripten_HandleFocus(int eventType, const EmscriptenFocusEvent *focusEvent, void *userData)
+ {
+     SDL_VideoDevice *device = userData;
+@@ -364,6 +418,8 @@ static EM_BOOL Emscripten_HandleFocus(int eventType, const EmscriptenFocusEvent
+     return SDL_EventEnabled(sdl_event_type);
+ }
+ 
++EMSCRIPTEN_DEFINE_TRAMPOLINE(Emscripten_HandleFocus, EmscriptenFocusEvent, EM_FALSE)
++
+ static bool IsFunctionKey(SDL_Scancode scancode)
+ {
+     if (scancode >= SDL_SCANCODE_F1 && scancode <= SDL_SCANCODE_F12) {
+@@ -459,20 +515,82 @@ static EM_BOOL Emscripten_HandleKey(int eventType, const EmscriptenKeyboardEvent
+         prevent_default = false;
+     }
+ 
++    /* ikvm-wasm: the text a key types comes from keydown's `key`, sent right after the key itself. keypress is
++     * deprecated, never follows a synthetic keydown, and could only be had by not preventing keydown. Ctrl
++     * without Alt (Alt+Ctrl is AltGr) and Meta are shortcuts, not text; SDL_SendKeyboardText drops control
++     * characters and anything while text input is off. */
++    if ((eventType == EMSCRIPTEN_EVENT_KEYDOWN) && SDL_utf8strlen(keyEvent->key) == 1 &&
++        !(keyEvent->ctrlKey && !keyEvent->altKey) && !keyEvent->metaKey) {
++        SDL_SendKeyboardText(keyEvent->key);
++    }
++
+     return prevent_default;
+ }
+ 
+-static EM_BOOL Emscripten_HandleKeyPress(int eventType, const EmscriptenKeyboardEvent *keyEvent, void *userData)
++static void Emscripten_HandleKey_Run(SDL_EmscriptenTask *task)
+ {
+-    SDL_WindowData *window_data = (SDL_WindowData *)userData;
++    Emscripten_HandleKey(task->type, (const EmscriptenKeyboardEvent *)SDL_EMSCRIPTEN_TASK_PAYLOAD(task), task->userdata);
++}
++
++/* Main browser thread only: key tasks held back while a clipboard shortcut's clipboard event is pending, so the
++ * shortcut's own key-up and anything typed meanwhile can't overtake its key-down. */
++static SDL_EmscriptenTask *Emscripten_held_keys;
++static SDL_EmscriptenTask **Emscripten_held_keys_tail = &Emscripten_held_keys;
++static bool Emscripten_holding_keys;
++
++static void Emscripten_PostKeyTask(SDL_EmscriptenTask *task)
++{
++    if (!task) {
++        return;
++    }
++    if (Emscripten_holding_keys) {
++        task->next = NULL;
++        *Emscripten_held_keys_tail = task;
++        Emscripten_held_keys_tail = &task->next;
++    } else {
++        SDL_Emscripten_PostTask(task);
++    }
++}
++
++static void Emscripten_ReleaseHeldKeys(void *unused)
++{
++    // A timeout queued during the keydown: the paste/copy/cut event it dispatched has been posted by now.
++    SDL_EmscriptenTask *task = Emscripten_held_keys;
++    Emscripten_held_keys = NULL;
++    Emscripten_held_keys_tail = &Emscripten_held_keys;
++    Emscripten_holding_keys = false;
++    while (task) {
++        SDL_EmscriptenTask *next = task->next;
++        SDL_Emscripten_PostTask(task);
++        task = next;
++    }
++}
+ 
+-    if (SDL_TextInputActive(window_data->window)) {
+-        if (SDL_utf8strlen(keyEvent->key) == 1) {
+-            SDL_SendKeyboardText(keyEvent->key);
+-            return EM_TRUE;
++static bool Emscripten_IsClipboardShortcut(const EmscriptenKeyboardEvent *keyEvent)
++{
++    return (keyEvent->ctrlKey || keyEvent->metaKey) && !keyEvent->altKey &&
++           (SDL_strcmp(keyEvent->code, "KeyV") == 0 || SDL_strcmp(keyEvent->code, "KeyC") == 0 ||
++            SDL_strcmp(keyEvent->code, "KeyX") == 0 || SDL_strcmp(keyEvent->code, "Insert") == 0);
++}
++
++// Main browser thread.
++static EM_BOOL Emscripten_HandleKey_Post(int eventType, const EmscriptenKeyboardEvent *keyEvent, void *userData)
++{
++    SDL_EmscriptenTask *task = SDL_Emscripten_AllocTask(Emscripten_HandleKey_Run, userData, eventType, keyEvent, sizeof(*keyEvent));
++    if (eventType == EMSCRIPTEN_EVENT_KEYDOWN && Emscripten_IsClipboardShortcut(keyEvent)) {
++        /* Let the browser fire paste/copy/cut, which a prevented keydown would suppress, and hold this key and
++         * every one after it until that event was posted (a timeout queued now runs after the clipboard event
++         * this keydown dispatches), so the application reads the pasted text when it sees Ctrl+V. */
++        if (!Emscripten_holding_keys) {
++            Emscripten_holding_keys = true;
++            emscripten_async_call(Emscripten_ReleaseHeldKeys, NULL, 0);
+         }
++        Emscripten_PostKeyTask(task);
++        return EM_FALSE;
+     }
+-    return EM_FALSE;
++    Emscripten_PostKeyTask(task);
++    // Keydown is always prevented, so browser shortcuts don't swallow game input; keyup has no default action.
++    return EM_TRUE;
+ }
+ 
+ static EM_BOOL Emscripten_HandleFullscreenChange(int eventType, const EmscriptenFullscreenChangeEvent *fullscreenChangeEvent, void *userData)
+@@ -514,6 +632,8 @@ static EM_BOOL Emscripten_HandleFullscreenChangeGlobal(int eventType, const Emsc
+     return EM_FALSE;
+ }
+ 
++EMSCRIPTEN_DEFINE_TRAMPOLINE(Emscripten_HandleFullscreenChangeGlobal, EmscriptenFullscreenChangeEvent, EM_FALSE)
++
+ static EM_BOOL Emscripten_HandleResize(int eventType, const EmscriptenUiEvent *uiEvent, void *userData)
+ {
+     SDL_WindowData *window_data = userData;
+@@ -546,7 +666,7 @@ static EM_BOOL Emscripten_HandleResize(int eventType, const EmscriptenUiEvent *u
+             }
+         }
+ 
+-        emscripten_set_canvas_element_size(window_data->canvas_id, SDL_lroundf(w * window_data->pixel_ratio), SDL_lroundf(h * window_data->pixel_ratio));
++        Emscripten_SetCanvasSize(window_data, SDL_lroundf(w * window_data->pixel_ratio), SDL_lroundf(h * window_data->pixel_ratio));
+ 
+         // set_canvas_size unsets this
+         if (!window_data->external_size && window_data->pixel_ratio != 1.0f) {
+@@ -565,6 +685,8 @@ static EM_BOOL Emscripten_HandleResize(int eventType, const EmscriptenUiEvent *u
+     return 0;
+ }
+ 
++EMSCRIPTEN_DEFINE_TRAMPOLINE(Emscripten_HandleResize, EmscriptenUiEvent, EM_FALSE)
++
+ static EM_BOOL Emscripten_HandleResizeGlobal(int eventType, const EmscriptenUiEvent *uiEvent, void *userData)
+ {
+     SDL_VideoDevice *device = userData;
+@@ -578,21 +700,43 @@ static EM_BOOL Emscripten_HandleResizeGlobal(int eventType, const EmscriptenUiEv
+     return prevent_default;
+ }
+ 
+-EM_BOOL
+-Emscripten_HandleCanvasResize(int eventType, const void *reserved, void *userData)
++EMSCRIPTEN_DEFINE_TRAMPOLINE(Emscripten_HandleResizeGlobal, EmscriptenUiEvent, EM_FALSE)
++
++static void Emscripten_HandleCanvasResize_Run(SDL_EmscriptenTask *task)
+ {
+     // this is used during fullscreen changes
+-    SDL_WindowData *window_data = userData;
++    SDL_WindowData *window_data = task->userdata;
+ 
+     if (window_data->fullscreen_resize) {
+         double css_w, css_h;
++        int canvas_w = 0, canvas_h = 0;
++        // emscripten's fullscreen strategy sized the canvas itself, on the main thread
++        if (emscripten_get_canvas_element_size(window_data->canvas_id, &canvas_w, &canvas_h) == EMSCRIPTEN_RESULT_SUCCESS) {
++            window_data->canvas_width = canvas_w;
++            window_data->canvas_height = canvas_h;
++        }
+         emscripten_get_element_css_size(window_data->canvas_id, &css_w, &css_h);
+         SDL_SendWindowEvent(window_data->window, SDL_EVENT_WINDOW_RESIZED, SDL_lroundf(css_w), SDL_lroundf(css_h));
+     }
++}
+ 
++// Main browser thread: emscripten's fullscreen strategy calls this there (its target thread is 0).
++EM_BOOL Emscripten_HandleCanvasResize(int eventType, const void *reserved, void *userData)
++{
++    SDL_Emscripten_Post(Emscripten_HandleCanvasResize_Run, userData, eventType, NULL, 0);
+     return 0;
+ }
+ 
++// Main browser thread: a ResizeObserver on the canvas saw its CSS size change (the page resized its container).
++EMSCRIPTEN_KEEPALIVE void Emscripten_QueueCanvasObservedResize(SDL_WindowData *window_data, int inner_w, int inner_h)
++{
++    EmscriptenUiEvent uiEvent;
++    SDL_zero(uiEvent);
++    uiEvent.windowInnerWidth = inner_w;
++    uiEvent.windowInnerHeight = inner_h;
++    SDL_Emscripten_Post(Emscripten_HandleResize_Run, window_data, EMSCRIPTEN_EVENT_RESIZE, &uiEvent, sizeof(uiEvent));
++}
++
+ static EM_BOOL Emscripten_HandleVisibilityChange(int eventType, const EmscriptenVisibilityChangeEvent *visEvent, void *userData)
+ {
+     SDL_WindowData *window_data = userData;
+@@ -600,12 +744,18 @@ static EM_BOOL Emscripten_HandleVisibilityChange(int eventType, const Emscripten
+     return 0;
+ }
+ 
+-static const char *Emscripten_HandleBeforeUnload(int eventType, const void *reserved, void *userData)
++EMSCRIPTEN_DEFINE_TRAMPOLINE(Emscripten_HandleVisibilityChange, EmscriptenVisibilityChangeEvent, EM_FALSE)
++
++static void Emscripten_HandleBeforeUnload_Run(SDL_EmscriptenTask *task)
+ {
+-    /* This event will need to be handled synchronously, e.g. using
+-       SDL_AddEventWatch, as the page is being closed *now*. */
+-    // No need to send a SDL_EVENT_QUIT, the app won't get control again.
+     SDL_SendAppEvent(SDL_EVENT_TERMINATING);
++}
++
++static const char *Emscripten_HandleBeforeUnload(int eventType, const void *reserved, void *userData)
++{
++    /* ikvm-wasm: this runs on the main browser thread, where SDL's state may not be touched; post the
++       termination to SDL's thread, which may or may not get to it before the page goes away. */
++    SDL_Emscripten_Post(Emscripten_HandleBeforeUnload_Run, NULL, eventType, NULL, 0);
+     return ""; // don't trigger confirmation dialog
+ }
+ 
+@@ -641,6 +791,8 @@ static EM_BOOL Emscripten_HandleOrientationChange(int eventType, const Emscripte
+     return 0;
+ }
+ 
++EMSCRIPTEN_DEFINE_TRAMPOLINE(Emscripten_HandleOrientationChange, EmscriptenOrientationChangeEvent, EM_FALSE)
++
+ // IF YOU CHANGE THIS STRUCTURE, YOU NEED TO UPDATE THE JAVASCRIPT THAT FILLS IT IN: SDL3.makePointerEventCStruct, below.
+ #define PTRTYPE_MOUSE 1
+ #define PTRTYPE_TOUCH 2
+@@ -656,6 +808,8 @@ typedef struct Emscripten_PointerEvent
+     float movementY;
+     float targetX;
+     float targetY;
++    float client_w;   // the target's CSS size, from the same getBoundingClientRect() as targetX/Y
++    float client_h;
+     float pressure;
+     float tangential_pressure;
+     float tiltx;
+@@ -682,12 +836,6 @@ static void Emscripten_HandleMouseButton(SDL_WindowData *window_data, const Emsc
+         const SDL_Mouse *mouse = SDL_GetMouse();
+         SDL_assert(mouse != NULL);
+ 
+-        if (down) {
+-            if (mouse->relative_mode && !window_data->has_pointer_lock) {
+-                emscripten_request_pointerlock(window_data->canvas_id, 0); // try to regrab lost pointer lock.
+-            }
+-        }
+-
+         SDL_SendMouseButton(0, window_data->window, SDL_DEFAULT_MOUSE_ID, sdl_button, down);
+ 
+         // We have an imaginary mouse capture, because we need SDL to not drop our imaginary mouse focus when we leave the canvas.
+@@ -713,8 +861,11 @@ static void Emscripten_UpdateMouseFromEvent(SDL_WindowData *window_data, const E
+     SDL_assert(event->pointer_type == PTRTYPE_MOUSE);
+ 
+     // rescale (in case canvas is being scaled)
+-    double client_w, client_h;
+-    emscripten_get_element_css_size(window_data->canvas_id, &client_w, &client_h);
++    double client_w = event->client_w, client_h = event->client_h;
++    if (client_w <= 0 || client_h <= 0) {
++        client_w = window_data->window->w;
++        client_h = window_data->window->h;
++    }
+     const double xscale = window_data->window->w / client_w;
+     const double yscale = window_data->window->h / client_h;
+ 
+@@ -742,8 +893,7 @@ static void Emscripten_UpdateTouchFromEvent(SDL_WindowData *window_data, const E
+         return;
+     }
+ 
+-    double client_w, client_h;
+-    emscripten_get_element_css_size(window_data->canvas_id, &client_w, &client_h);
++    const double client_w = event->client_w, client_h = event->client_h;
+ 
+     const SDL_FingerID id = event->pointerid + 1;
+     float x, y;
+@@ -780,8 +930,11 @@ static void Emscripten_UpdatePenFromEvent(SDL_WindowData *window_data, const Ems
+     const SDL_PenID pen = SDL_FindPenByHandle((void *) (size_t) 1);   // something > 0 for the single pen handle.
+     if (pen) {
+         // rescale (in case canvas is being scaled)
+-        double client_w, client_h;
+-        emscripten_get_element_css_size(window_data->canvas_id, &client_w, &client_h);
++        double client_w = event->client_w, client_h = event->client_h;
++        if (client_w <= 0 || client_h <= 0) {
++            client_w = window_data->window->w;
++            client_h = window_data->window->h;
++        }
+         const double xscale = window_data->window->w / client_w;
+         const double yscale = window_data->window->h / client_h;
+ 
+@@ -842,8 +995,11 @@ static void Emscripten_HandleMouseFocus(SDL_WindowData *window_data, const Emscr
+     if (!isPointerLocked) {
+         // rescale (in case canvas is being scaled)
+         float mx, my;
+-        double client_w, client_h;
+-        emscripten_get_element_css_size(window_data->canvas_id, &client_w, &client_h);
++        double client_w = event->client_w, client_h = event->client_h;
++        if (client_w <= 0 || client_h <= 0) {
++            client_w = window_data->window->w;
++            client_h = window_data->window->h;
++        }
+ 
+         mx = (float)(event->targetX * (window_data->window->w / client_w));
+         my = (float)(event->targetY * (window_data->window->h / client_h));
+@@ -915,8 +1071,7 @@ static void Emscripten_HandleTouchCancel(SDL_WindowData *window_data, const Emsc
+         return;
+     }
+ 
+-    double client_w, client_h;
+-    emscripten_get_element_css_size(window_data->canvas_id, &client_w, &client_h);
++    const double client_w = event->client_w, client_h = event->client_h;
+ 
+     const SDL_FingerID id = event->pointerid + 1;
+     float x, y;
+@@ -954,13 +1109,39 @@ EMSCRIPTEN_KEEPALIVE void Emscripten_HandlePointerGeneric(SDL_WindowData *window
+     Emscripten_UpdatePointerFromEvent(window_data, event);
+ }
+ 
++#define EMSCRIPTEN_POINTER_ENTER 0
++#define EMSCRIPTEN_POINTER_LEAVE 1
++#define EMSCRIPTEN_POINTER_GENERIC 2
++
++static void Emscripten_PointerEvent_Run(SDL_EmscriptenTask *task)
++{
++    const Emscripten_PointerEvent *event = (const Emscripten_PointerEvent *)SDL_EMSCRIPTEN_TASK_PAYLOAD(task);
++    switch (task->type) {
++    case EMSCRIPTEN_POINTER_ENTER:
++        Emscripten_HandlePointerEnter(task->userdata, event);
++        break;
++    case EMSCRIPTEN_POINTER_LEAVE:
++        Emscripten_HandlePointerLeave(task->userdata, event);
++        break;
++    default:
++        Emscripten_HandlePointerGeneric(task->userdata, event);
++        break;
++    }
++}
++
++// Main browser thread: the pointer listeners' event, copied for SDL's thread.
++EMSCRIPTEN_KEEPALIVE void Emscripten_QueuePointerEvent(int kind, SDL_WindowData *window_data, const Emscripten_PointerEvent *event)
++{
++    SDL_Emscripten_Post(Emscripten_PointerEvent_Run, window_data, kind, event, sizeof(*event));
++}
++
+ static void Emscripten_prep_pointer_event_callbacks(void)
+ {
+     MAIN_THREAD_EM_ASM({
+         var SDL3 = Module['SDL3'];
+ 
+         if (SDL3.makePointerEventCStruct === undefined) {
+-            SDL3.makePointerEventCStruct = function(left, top, event) {
++            SDL3.makePointerEventCStruct = function(rect, event) {
+                 var ptrtype = 0;
+                 if (event.pointerType == "mouse") {
+                     ptrtype = 1;
+@@ -982,8 +1163,10 @@ static void Emscripten_prep_pointer_event_callbacks(void)
+                     HEAP32[idx++] = (event.type == "pointerdown") ? 1 : 0;
+                     HEAPF32[idx++] = event.movementX;
+                     HEAPF32[idx++] = event.movementY;
+-                    HEAPF32[idx++] = event.clientX - left;
+-                    HEAPF32[idx++] = event.clientY - top;
++                    HEAPF32[idx++] = event.clientX - (rect ? rect.left : 0);
++                    HEAPF32[idx++] = event.clientY - (rect ? rect.top : 0);
++                    HEAPF32[idx++] = rect ? rect.width : 0;
++                    HEAPF32[idx++] = rect ? rect.height : 0;
+                     if (ptrtype == 3) {
+                         HEAPF32[idx++] = event.pressure;
+                         HEAPF32[idx++] = event.tangentialPressure;
+@@ -1007,32 +1190,30 @@ static void Emscripten_set_pointer_event_callbacks(SDL_WindowData *data)
+         if (target) {
+             var SDL3 = Module['SDL3'];
+             var data = $0;
+-            target.sdlEventHandlerPointerEnter = function(event) {
+-                var rect = target.getBoundingClientRect();
+-                var d = SDL3.makePointerEventCStruct(rect.left, rect.top, event);
+-                if (d != 0)
+-                {
+-                    _Emscripten_HandlePointerEnter(SDL3.JSVarToCPtr(data), d);
+-                    _SDL_free(d);
+-                }
+-            };
+-            target.sdlEventHandlerPointerLeave = function(event) {
++            var queue = function(kind, event) {
+                 var rect = target.getBoundingClientRect();
+-                var d = SDL3.makePointerEventCStruct(rect.left, rect.top, event);
++                var d = SDL3.makePointerEventCStruct(rect, event);
+                 if (d != 0)
+                 {
+-                    _Emscripten_HandlePointerLeave(SDL3.JSVarToCPtr(data), d);
++                    _Emscripten_QueuePointerEvent(kind, SDL3.JSVarToCPtr(data), d);
+                     _SDL_free(d);
+                 }
+             };
++            target.sdlEventHandlerPointerEnter = function(event) { queue(0, event); };
++            target.sdlEventHandlerPointerLeave = function(event) { queue(1, event); };
+             target.sdlEventHandlerPointerGeneric = function(event) {
+-                var rect = target.getBoundingClientRect();
+-                var d = SDL3.makePointerEventCStruct(rect.left, rect.top, event);
+-                if (d != 0)
+-                {
+-                    _Emscripten_HandlePointerGeneric(SDL3.JSVarToCPtr(data), d);
+-                    _SDL_free(d);
++                // ikvm-wasm: relative mode lost its lock (Escape, focus loss): take it back in this user gesture,
++                // which SDL's own thread can't be relied on to do while the activation lasts.
++                if (event.type == "pointerdown" && SDL3.wantRelative && document.pointerLockElement !== target) {
++                    try {
++                        var p = target.requestPointerLock();
++                        if (p && p.catch) {
++                            p.catch(function() {});
++                        }
++                    } catch (e) {
++                    }
+                 }
++                queue(2, event);
+             };
+ 
+             target.style.touchAction = "none";  // or mobile devices will scroll as your touch moves across the element.
+@@ -1076,6 +1257,17 @@ EMSCRIPTEN_KEEPALIVE void Emscripten_HandleMouseButtonUpGlobal(SDL_VideoDevice *
+     }
+ }
+ 
++static void Emscripten_MouseButtonUpGlobal_Run(SDL_EmscriptenTask *task)
++{
++    Emscripten_HandleMouseButtonUpGlobal(task->userdata, (const Emscripten_PointerEvent *)SDL_EMSCRIPTEN_TASK_PAYLOAD(task));
++}
++
++// Main browser thread.
++EMSCRIPTEN_KEEPALIVE void Emscripten_QueueMouseButtonUpGlobal(SDL_VideoDevice *device, const Emscripten_PointerEvent *event)
++{
++    SDL_Emscripten_Post(Emscripten_MouseButtonUpGlobal_Run, device, 0, event, sizeof(*event));
++}
++
+ static void Emscripten_set_global_mouseup_callback(SDL_VideoDevice *device)
+ {
+     Emscripten_prep_pointer_event_callbacks();
+@@ -1085,10 +1277,10 @@ static void Emscripten_set_global_mouseup_callback(SDL_VideoDevice *device)
+         if (target) {
+             target.sdlEventHandlerMouseButtonUpGlobal = function(event) {
+                 var SDL3 = Module['SDL3'];
+-                var d = SDL3.makePointerEventCStruct(0, 0, event);
++                var d = SDL3.makePointerEventCStruct(null, event);
+                 if (d != 0)
+                 {
+-                    _Emscripten_HandleMouseButtonUpGlobal(SDL3.JSVarToCPtr($0), d);
++                    _Emscripten_QueueMouseButtonUpGlobal(SDL3.JSVarToCPtr($0), d);
+                     _SDL_free(d);
+                 }
+             };
+@@ -1135,7 +1327,45 @@ EMSCRIPTEN_KEEPALIVE void Emscripten_SendDragFileEvent(SDL_WindowData *window_da
+     SDL_SendDropFile(window_data->window, NULL, filename);
+ }
+ 
+-EM_JS_DEPS(dragndrop, "$writeArrayToMemory");
++#define EMSCRIPTEN_DROP_POSITION 0
++#define EMSCRIPTEN_DROP_COMPLETE 1
++#define EMSCRIPTEN_DROP_TEXT 2
++#define EMSCRIPTEN_DROP_FILE 3
++
++static void Emscripten_DropEvent_Run(SDL_EmscriptenTask *task)
++{
++    void *payload = SDL_EMSCRIPTEN_TASK_PAYLOAD(task);
++    switch (task->type) {
++    case EMSCRIPTEN_DROP_POSITION:
++        Emscripten_SendDragEvent(task->userdata, (const Emscripten_DropEvent *)payload);
++        break;
++    case EMSCRIPTEN_DROP_COMPLETE:
++        Emscripten_SendDragCompleteEvent(task->userdata);
++        break;
++    case EMSCRIPTEN_DROP_TEXT:
++        Emscripten_SendDragTextEvent(task->userdata, (char *)payload);
++        break;
++    case EMSCRIPTEN_DROP_FILE:
++        Emscripten_SendDragFileEvent(task->userdata, (char *)payload);
++        break;
++    }
++}
++
++// Main browser thread. `data` is an Emscripten_DropEvent, a string, or NULL, by `kind`; it is copied.
++EMSCRIPTEN_KEEPALIVE void Emscripten_QueueDropEvent(int kind, SDL_WindowData *window_data, const void *data)
++{
++    size_t size = 0;
++    if (kind == EMSCRIPTEN_DROP_POSITION) {
++        size = sizeof(Emscripten_DropEvent);
++    } else if (data && (kind == EMSCRIPTEN_DROP_TEXT || kind == EMSCRIPTEN_DROP_FILE)) {
++        size = SDL_strlen((const char *)data) + 1;
++    }
++    SDL_Emscripten_Post(Emscripten_DropEvent_Run, window_data, kind, data, size);
++}
++
++/* ikvm-wasm: no $FS here. Under WasmFS its JS API needs -sFORCE_FILESYSTEM, and depending on it breaks links without
++ * that; every FS use below sits in a try, so without FORCE_FILESYSTEM a dropped file is just not delivered. */
++EM_JS_DEPS(dragndrop, "$writeArrayToMemory,$stringToNewUTF8");
+ 
+ static void Emscripten_set_drag_event_callbacks(SDL_WindowData *data)
+ {
+@@ -1159,7 +1389,7 @@ static void Emscripten_set_drag_event_callbacks(SDL_WindowData *data)
+ 
+             SDL3.eventHandlerDropDragover = function(event) {
+                 event.preventDefault();
+-                var d = makeDropEventCStruct(event); if (d != 0) { _Emscripten_SendDragEvent(data, d); _SDL_free(d); }
++                var d = makeDropEventCStruct(event); if (d != 0) { _Emscripten_QueueDropEvent(0, data, d); _SDL_free(d); }
+             };
+             target.addEventListener("dragover", SDL3.eventHandlerDropDragover);
+ 
+@@ -1173,7 +1403,7 @@ static void Emscripten_set_drag_event_callbacks(SDL_WindowData *data)
+                 event.preventDefault();
+                 if (event.dataTransfer.types.includes("text/plain")) {
+                     let plain_text = stringToNewUTF8(event.dataTransfer.getData("text/plain"));
+-                    _Emscripten_SendDragTextEvent(data, plain_text);
++                    _Emscripten_QueueDropEvent(2, data, plain_text);
+                     _Emscripten_force_free(plain_text);
+                 } else if (event.dataTransfer.types.includes("Files")) {
+                     let files_read = 0;
+@@ -1195,7 +1425,7 @@ static void Emscripten_set_drag_event_callbacks(SDL_WindowData *data)
+                                 var stream = FS.open(fs_filepath, "w");
+                                 FS.write(stream, contents_array8, 0, contents_array8.length, 0);
+                                 FS.close(stream);
+-                                _Emscripten_SendDragFileEvent(data, c_fs_filepath);
++                                _Emscripten_QueueDropEvent(3, data, c_fs_filepath);
+                             } catch (e) {
+                                 // if this threw an exception at any point, we skip this drop event. Sorry!
+                             }
+@@ -1210,17 +1440,17 @@ static void Emscripten_set_drag_event_callbacks(SDL_WindowData *data)
+                     function onFileRead() {
+                         ++files_read;
+                         if (files_read === files_to_read) {
+-                            _Emscripten_SendDragCompleteEvent(data);
++                            _Emscripten_QueueDropEvent(1, data, 0);
+                         }
+                     }
+                 }
+-                _Emscripten_SendDragCompleteEvent(data);
++                _Emscripten_QueueDropEvent(1, data, 0);
+             };
+             target.addEventListener("drop", SDL3.eventHandlerDropDrop);
+ 
+             SDL3.eventHandlerDropDragend = function(event) {
+                 event.preventDefault();
+-                _Emscripten_SendDragCompleteEvent(data);
++                _Emscripten_QueueDropEvent(1, data, 0);
+             };
+             target.addEventListener("dragend", SDL3.eventHandlerDropDragend);
+             target.addEventListener("dragleave", SDL3.eventHandlerDropDragend);
+@@ -1239,20 +1469,23 @@ static void Emscripten_unset_drag_event_callbacks(SDL_WindowData *data)
+             target.removeEventListener("drop", SDL3.eventHandlerDropDrop);
+             SDL3.drop_count = undefined;
+ 
+-            function recursive_remove(dirpath) {
+-                FS.readdir(dirpath).forEach((filename) => {
+-                    const p = `${dirpath}/${filename}`;
+-                    const p_s = FS.stat(p);
+-                    if (FS.isFile(p_s.mode)) {
+-                        FS.unlink(p);
+-                    } else if (FS.isDir(p)) {
+-                        recursive_remove(p);
+-                    }
+-                });
+-                FS.rmdir(dirpath);
+-            }("/tmp/filedrop");
+-
+-            FS.rmdir("/tmp/filedrop");
++            try {
++                (function recursive_remove(dirpath) {
++                    FS.readdir(dirpath).forEach((filename) => {
++                        if (filename === "." || filename === "..") {
++                            return;
++                        }
++                        const p = `${dirpath}/${filename}`;
++                        if ((FS.stat(p).mode & 0o170000) === 0o040000) {
++                            recursive_remove(p);
++                        } else {
++                            FS.unlink(p);
++                        }
++                    });
++                    FS.rmdir(dirpath);
++                })("/tmp/filedrop");
++            } catch (e) {
++            }
+             target.removeEventListener("dragover", SDL3.eventHandlerDropDragover);
+             SDL3.eventHandlerDropDragover = undefined;
+             SDL3.eventHandlerDropDrop = undefined;
+@@ -1280,28 +1513,36 @@ void Emscripten_RegisterGlobalEventHandlers(SDL_VideoDevice *device)
+ {
+     Emscripten_set_global_mouseup_callback(device);
+ 
+-    emscripten_set_focus_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, device, 0, Emscripten_HandleFocus);
+-    emscripten_set_blur_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, device, 0, Emscripten_HandleFocus);
++    emscripten_set_focus_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_WINDOW, device, 0, Emscripten_HandleFocus_Post, EMSCRIPTEN_MAIN_THREAD);
++    emscripten_set_blur_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_WINDOW, device, 0, Emscripten_HandleFocus_Post, EMSCRIPTEN_MAIN_THREAD);
+ 
+-    emscripten_set_pointerlockchange_callback(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, device, 0, Emscripten_HandlePointerLockChangeGlobal);
++    emscripten_set_pointerlockchange_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, device, 0, Emscripten_HandlePointerLockChangeMain, EMSCRIPTEN_MAIN_THREAD);
+ 
+-    emscripten_set_fullscreenchange_callback(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, device, 0, Emscripten_HandleFullscreenChangeGlobal);
++    emscripten_set_fullscreenchange_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, device, 0, Emscripten_HandleFullscreenChangeGlobal_Post, EMSCRIPTEN_MAIN_THREAD);
+ 
+-    emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, device, 0, Emscripten_HandleResizeGlobal);
++    emscripten_set_resize_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_WINDOW, device, 0, Emscripten_HandleResizeGlobal_Post, EMSCRIPTEN_MAIN_THREAD);
+ }
+ 
+ void Emscripten_UnregisterGlobalEventHandlers(SDL_VideoDevice *device)
+ {
+     Emscripten_unset_global_mouseup_callback(device);
+ 
+-    emscripten_set_focus_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, NULL, 0, NULL);
+-    emscripten_set_blur_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, NULL, 0, NULL);
++    emscripten_set_focus_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_WINDOW, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
++    emscripten_set_blur_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_WINDOW, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
++
++    emscripten_set_pointerlockchange_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
+ 
+-    emscripten_set_pointerlockchange_callback(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, NULL, 0, NULL);
++    emscripten_set_fullscreenchange_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
++
++    emscripten_set_resize_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_WINDOW, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
++}
+ 
+-    emscripten_set_fullscreenchange_callback(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, NULL, 0, NULL);
++static void Emscripten_HandleLockKeysCheck_Run(SDL_EmscriptenTask *task);
+ 
+-    emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, NULL, 0, NULL);
++// Main browser thread.
++EMSCRIPTEN_KEEPALIVE void Emscripten_QueueLockKeysCheck(SDL_WindowData *window_data, EM_BOOL capslock, EM_BOOL numlock, EM_BOOL scrolllock)
++{
++    SDL_Emscripten_Post(Emscripten_HandleLockKeysCheck_Run, window_data, (capslock ? 1 : 0) | (numlock ? 2 : 0) | (scrolllock ? 4 : 0), NULL, 0);
+ }
+ 
+ EMSCRIPTEN_KEEPALIVE void Emscripten_HandleLockKeysCheck(SDL_WindowData *window_data, EM_BOOL capslock, EM_BOOL numlock, EM_BOOL scrolllock)
+@@ -1315,14 +1556,19 @@ EMSCRIPTEN_KEEPALIVE void Emscripten_HandleLockKeysCheck(SDL_WindowData *window_
+     }
+ }
+ 
++static void Emscripten_HandleLockKeysCheck_Run(SDL_EmscriptenTask *task)
++{
++    Emscripten_HandleLockKeysCheck(task->userdata, (task->type & 1) != 0, (task->type & 2) != 0, (task->type & 4) != 0);
++}
++
+ void Emscripten_RegisterEventHandlers(SDL_WindowData *data)
+ {
+     const char *keyElement;
+ 
+     // There is only one window and that window is the canvas
+-    emscripten_set_wheel_callback(data->canvas_id, data, 0, Emscripten_HandleWheel);
++    emscripten_set_wheel_callback_on_thread(data->canvas_id, data, 0, Emscripten_HandleWheel_Post, EMSCRIPTEN_MAIN_THREAD);
+ 
+-    emscripten_set_orientationchange_callback(data, 0, Emscripten_HandleOrientationChange);
++    emscripten_set_orientationchange_callback_on_thread(data, 0, Emscripten_HandleOrientationChange_Post, EMSCRIPTEN_MAIN_THREAD);
+ 
+     keyElement = Emscripten_GetKeyboardTargetElement(data->keyboard_element);
+     if (keyElement) {
+@@ -1338,9 +1584,9 @@ void Emscripten_RegisterEventHandlers(SDL_WindowData *data)
+         // detection in `SDL_SendKeyboardKeyInternal`).
+         //
+         // We must clear any prior handler on this target before installing ours:
+-        emscripten_set_keydown_callback(keyElement, NULL, 0, NULL);
+-        emscripten_set_keyup_callback(keyElement, NULL, 0, NULL);
+-        emscripten_set_keypress_callback(keyElement, NULL, 0, NULL);
++        emscripten_set_keydown_callback_on_thread(keyElement, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
++        emscripten_set_keyup_callback_on_thread(keyElement, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
++        emscripten_set_keypress_callback_on_thread(keyElement, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
+ 
+         MAIN_THREAD_EM_ASM_INT({
+             var data = $0;
+@@ -1357,17 +1603,16 @@ void Emscripten_RegisterEventHandlers(SDL_WindowData *data)
+                 // don't try to adjust the state on the actual lock key presses; the normal key handler will catch that and adjust.
+                 if ((event.key != "CapsLock") && (event.key != "NumLock") && (event.key != "ScrollLock"))
+                 {
+-                    _Emscripten_HandleLockKeysCheck(Module['SDL3'].JSVarToCPtr(data), event.getModifierState("CapsLock"), event.getModifierState("NumLock"), event.getModifierState("ScrollLock"));
++                    _Emscripten_QueueLockKeysCheck(Module['SDL3'].JSVarToCPtr(data), event.getModifierState("CapsLock"), event.getModifierState("NumLock"), event.getModifierState("ScrollLock"));
+                 }
+             };
+             document.addEventListener("keydown", document.sdlEventHandlerLockKeysCheck);
+         }, data);
+-        emscripten_set_keydown_callback(keyElement, data, 0, Emscripten_HandleKey);
+-        emscripten_set_keyup_callback(keyElement, data, 0, Emscripten_HandleKey);
+-        emscripten_set_keypress_callback(keyElement, data, 0, Emscripten_HandleKeyPress);
++        emscripten_set_keydown_callback_on_thread(keyElement, data, 0, Emscripten_HandleKey_Post, EMSCRIPTEN_MAIN_THREAD);
++        emscripten_set_keyup_callback_on_thread(keyElement, data, 0, Emscripten_HandleKey_Post, EMSCRIPTEN_MAIN_THREAD);
+     }
+ 
+-    emscripten_set_visibilitychange_callback(data, 0, Emscripten_HandleVisibilityChange);
++    emscripten_set_visibilitychange_callback_on_thread(data, 0, Emscripten_HandleVisibilityChange_Post, EMSCRIPTEN_MAIN_THREAD);
+ 
+     emscripten_set_beforeunload_callback(data, Emscripten_HandleBeforeUnload);
+ 
+@@ -1377,6 +1622,18 @@ void Emscripten_RegisterEventHandlers(SDL_WindowData *data)
+ 
+     // !!! FIXME: currently Emscripten doesn't have a Drop Events functions like emscripten_set_*_callback, but we should use those when they do:
+     Emscripten_set_drag_event_callbacks(data);
++
++    // ikvm-wasm: the page may resize the canvas's container without the browser window resizing.
++    MAIN_THREAD_EM_ASM({
++        var target = document.querySelector(UTF8ToString($1));
++        if (target && typeof(ResizeObserver) !== 'undefined') {
++            var data = $0;
++            target.sdlResizeObserver = new ResizeObserver(function() {
++                _Emscripten_QueueCanvasObservedResize(Module['SDL3'].JSVarToCPtr(data), window.innerWidth, window.innerHeight);
++            });
++            target.sdlResizeObserver.observe(target);
++        }
++    }, data, data->canvas_id);
+ }
+ 
+ void Emscripten_UnregisterEventHandlers(SDL_WindowData *data)
+@@ -1390,24 +1647,35 @@ void Emscripten_UnregisterEventHandlers(SDL_WindowData *data)
+     // !!! FIXME:  https://github.com/emscripten-core/emscripten/issues/7278#issuecomment-2280024621
+     Emscripten_unset_pointer_event_callbacks(data);
+ 
++    MAIN_THREAD_EM_ASM({
++        var target = document.querySelector(UTF8ToString($0));
++        if (target && target.sdlResizeObserver) {
++            target.sdlResizeObserver.disconnect();
++            target.sdlResizeObserver = undefined;
++        }
++    }, data->canvas_id);
++
+     // only works due to having one window
+-    emscripten_set_wheel_callback(data->canvas_id, NULL, 0, NULL);
++    emscripten_set_wheel_callback_on_thread(data->canvas_id, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
+ 
+-    emscripten_set_orientationchange_callback(NULL, 0, NULL);
++    emscripten_set_orientationchange_callback_on_thread(NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
+ 
+     keyElement = Emscripten_GetKeyboardTargetElement(data->keyboard_element);
+     if (keyElement) {
+-        emscripten_set_keydown_callback(keyElement, NULL, 0, NULL);
+-        emscripten_set_keyup_callback(keyElement, NULL, 0, NULL);
+-        emscripten_set_keypress_callback(keyElement, NULL, 0, NULL);
++        emscripten_set_keydown_callback_on_thread(keyElement, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
++        emscripten_set_keyup_callback_on_thread(keyElement, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
++        emscripten_set_keypress_callback_on_thread(keyElement, NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
+         MAIN_THREAD_EM_ASM_INT({
+             document.removeEventListener("keydown", document.sdlEventHandlerLockKeysCheck);
+         });
+     }
+ 
+-    emscripten_set_visibilitychange_callback(NULL, 0, NULL);
++    emscripten_set_visibilitychange_callback_on_thread(NULL, 0, NULL, EMSCRIPTEN_MAIN_THREAD);
+ 
+     emscripten_set_beforeunload_callback(NULL, NULL);
++
++    // Whatever was queued for this window is moot now.
++    SDL_Emscripten_CancelTasks(data);
+ }
+ 
+ #endif // SDL_VIDEO_DRIVER_EMSCRIPTEN
+diff --git a/src/video/emscripten/SDL_emscriptenframebuffer.c b/src/video/emscripten/SDL_emscriptenframebuffer.c
+index 87e00bbeb..0a8bf3598 100644
+--- a/src/video/emscripten/SDL_emscriptenframebuffer.c
++++ b/src/video/emscripten/SDL_emscriptenframebuffer.c
+@@ -20,7 +20,7 @@
+ */
+ #include "SDL_internal.h"
+ 
+-#ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN
++#if defined(SDL_VIDEO_DRIVER_EMSCRIPTEN) && !defined(SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK) // ikvm-wasm: no WebGL / 2D canvas with wink
+ 
+ #include "SDL_emscriptenvideo.h"
+ #include "SDL_emscriptenframebuffer.h"
+diff --git a/src/video/emscripten/SDL_emscriptenmouse.c b/src/video/emscripten/SDL_emscriptenmouse.c
+index c2f4b817a..e1ff05133 100644
+--- a/src/video/emscripten/SDL_emscriptenmouse.c
++++ b/src/video/emscripten/SDL_emscriptenmouse.c
+@@ -145,26 +145,23 @@ static void Emscripten_FreeCursor(SDL_Cursor *cursor)
+ static bool Emscripten_ShowCursor(SDL_Cursor *cursor)
+ {
+     SDL_CursorData *curdata;
+-    if (SDL_GetMouseFocus() != NULL) {
++    SDL_Window *focus = SDL_GetMouseFocus();
++    if (focus != NULL && focus->internal) {
++        // ikvm-wasm: the focused window's own canvas, not whatever Module['canvas'] is on the main thread.
++        const char *canvas_id = focus->internal->canvas_id;
++        const char *css = "none";
+         if (cursor && cursor->internal) {
+             curdata = cursor->internal;
+-
+-            if (curdata->system_cursor) {
+-                /* *INDENT-OFF* */ // clang-format off
+-                MAIN_THREAD_EM_ASM({
+-                    if (Module['canvas']) {
+-                        Module['canvas'].style['cursor'] = UTF8ToString($0);
+-                    }
+-                }, curdata->system_cursor);
+-                /* *INDENT-ON* */ // clang-format on
+-            }
+-        } else {
++            css = curdata->system_cursor;
++        }
++        if (css) {
+             /* *INDENT-OFF* */ // clang-format off
+-            MAIN_THREAD_EM_ASM(
+-                if (Module['canvas']) {
+-                    Module['canvas'].style['cursor'] = 'none';
++            MAIN_THREAD_EM_ASM({
++                var canvas = document.querySelector(UTF8ToString($0));
++                if (canvas) {
++                    canvas.style['cursor'] = UTF8ToString($1);
+                 }
+-            );
++            }, canvas_id, css);
+             /* *INDENT-ON* */ // clang-format on
+         }
+     }
+@@ -176,6 +173,12 @@ static bool Emscripten_SetRelativeMouseMode(bool enabled)
+     SDL_Window *window;
+     SDL_WindowData *window_data;
+ 
++    // ikvm-wasm: the canvas's pointerdown listener takes the lock back after the browser dropped it (Escape),
++    // inside the click, where a request from this thread may come too late.
++    MAIN_THREAD_ASYNC_EM_ASM({
++        Module['SDL3'].wantRelative = $0 != 0;
++    }, enabled ? 1 : 0);
++
+     // TODO: pointer lock isn't actually enabled yet
+     if (enabled) {
+         window = SDL_GetMouseFocus();
+diff --git a/src/video/emscripten/SDL_emscriptenopengles.c b/src/video/emscripten/SDL_emscriptenopengles.c
+index 3ecb5cd1f..84e414a54 100644
+--- a/src/video/emscripten/SDL_emscriptenopengles.c
++++ b/src/video/emscripten/SDL_emscriptenopengles.c
+@@ -20,7 +20,7 @@
+ */
+ #include "SDL_internal.h"
+ 
+-#ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN
++#if defined(SDL_VIDEO_DRIVER_EMSCRIPTEN) && !defined(SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK) // ikvm-wasm: no WebGL / 2D canvas with wink
+ 
+ #include <emscripten/emscripten.h>
+ #include <emscripten/html5_webgl.h>
+diff --git a/src/video/emscripten/SDL_emscriptenvideo.c b/src/video/emscripten/SDL_emscriptenvideo.c
+index cd979af8b..cffbaf501 100644
+--- a/src/video/emscripten/SDL_emscriptenvideo.c
++++ b/src/video/emscripten/SDL_emscriptenvideo.c
+@@ -28,10 +28,18 @@
+ #include "../../SDL_hints_c.h"
+ 
+ #include "SDL_emscriptenvideo.h"
++#ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK
++#include "SDL_emscriptenwink.h"
++#else
+ #include "SDL_emscriptenopengles.h"
++#endif
+ #include "SDL_emscriptenframebuffer.h"
+ #include "SDL_emscriptenevents.h"
+ #include "SDL_emscriptenmouse.h"
++#include "SDL_emscriptenclipboard.h"
++#include "../../core/emscripten/SDL_emscriptentask.h"
++#include <emscripten/threading.h>
++#include <math.h>
+ 
+ #define EMSCRIPTENVID_DRIVER_NAME "emscripten"
+ 
+@@ -126,11 +134,30 @@ static void Emscripten_UnlistenSystemTheme(void)
+     });
+ }
+ 
+-EMSCRIPTEN_KEEPALIVE void Emscripten_SendSystemThemeChangedEvent(void)
++static void Emscripten_SystemThemeChanged_Run(SDL_EmscriptenTask *task)
+ {
+     SDL_SetSystemTheme(Emscripten_GetSystemTheme());
+ }
+ 
++// Main browser thread (the matchMedia listener): SDL's state changes on SDL's thread.
++EMSCRIPTEN_KEEPALIVE void Emscripten_SendSystemThemeChangedEvent(void)
++{
++    SDL_Emscripten_Post(Emscripten_SystemThemeChanged_Run, NULL, 0, NULL, 0);
++}
++
++#ifdef __EMSCRIPTEN_PTHREADS__
++static int Emscripten_WaitEventTimeout(SDL_VideoDevice *_this, Sint64 timeoutNS)
++{
++    // Woken by a posted DOM event or SDL_PushEvent from another thread; never returns to the JS event loop.
++    return SDL_Emscripten_WaitTasks(timeoutNS);
++}
++
++static void Emscripten_SendWakeupEvent(SDL_VideoDevice *_this, SDL_Window *window)
++{
++    SDL_Emscripten_WakeTasks();
++}
++#endif
++
+ static SDL_VideoDevice *Emscripten_CreateDevice(void)
+ {
+     SDL_VideoDevice *device;
+@@ -154,6 +181,10 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
+     device->SetDisplayMode = Emscripten_SetDisplayMode;
+ 
+     device->PumpEvents = Emscripten_PumpEvents;
++#ifdef __EMSCRIPTEN_PTHREADS__
++    device->WaitEventTimeout = Emscripten_WaitEventTimeout;
++    device->SendWakeupEvent = Emscripten_SendWakeupEvent;
++#endif
+ 
+     device->CreateSDLWindow = Emscripten_CreateWindow;
+     device->SetWindowTitle = Emscripten_SetWindowTitle;
+@@ -173,6 +204,29 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
+     device->SetWindowFullscreen = Emscripten_SetWindowFullscreen;
+     device->SetWindowFillDocument = Emscripten_SetWindowFillDocument;
+ 
++    device->SetClipboardText = Emscripten_SetClipboardText;
++    device->GetClipboardText = Emscripten_GetClipboardText;
++    device->HasClipboardText = Emscripten_HasClipboardText;
++
++#ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK
++    /* No 2D-canvas framebuffer: a canvas that has a 2D context can't have wink's WebGPU one. SDL's software
++     * renderer has nowhere to present without it, which nothing here uses. */
++    device->GL_LoadLibrary = Emscripten_Wink_GL_LoadLibrary;
++    device->GL_GetProcAddress = Emscripten_Wink_GL_GetProcAddress;
++    device->GL_UnloadLibrary = Emscripten_Wink_GL_UnloadLibrary;
++    device->GL_CreateContext = Emscripten_Wink_GL_CreateContext;
++    device->GL_MakeCurrent = Emscripten_Wink_GL_MakeCurrent;
++    device->GL_SetSwapInterval = Emscripten_Wink_GL_SetSwapInterval;
++    device->GL_GetSwapInterval = Emscripten_Wink_GL_GetSwapInterval;
++    device->GL_SwapWindow = Emscripten_Wink_GL_SwapWindow;
++    device->GL_DestroyContext = Emscripten_Wink_GL_DestroyContext;
++
++    device->Vulkan_LoadLibrary = Emscripten_Wink_Vulkan_LoadLibrary;
++    device->Vulkan_UnloadLibrary = Emscripten_Wink_Vulkan_UnloadLibrary;
++    device->Vulkan_GetInstanceExtensions = Emscripten_Wink_Vulkan_GetInstanceExtensions;
++    device->Vulkan_CreateSurface = Emscripten_Wink_Vulkan_CreateSurface;
++    device->Vulkan_DestroySurface = Emscripten_Wink_Vulkan_DestroySurface;
++#else
+     device->CreateWindowFramebuffer = Emscripten_CreateWindowFramebuffer;
+     device->UpdateWindowFramebuffer = Emscripten_UpdateWindowFramebuffer;
+     device->DestroyWindowFramebuffer = Emscripten_DestroyWindowFramebuffer;
+@@ -186,6 +240,7 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
+     device->GL_GetSwapInterval = Emscripten_GLES_GetSwapInterval;
+     device->GL_SwapWindow = Emscripten_GLES_SwapWindow;
+     device->GL_DestroyContext = Emscripten_GLES_DestroyContext;
++#endif
+ 
+     device->free = Emscripten_DeleteDevice;
+ 
+@@ -195,7 +250,82 @@ static SDL_VideoDevice *Emscripten_CreateDevice(void)
+     return device;
+ }
+ 
++#ifdef __EMSCRIPTEN_PTHREADS__
++/* ikvm-wasm: a worker can wait for the dialog without Asyncify: the main thread builds it and stays free to run it,
++ * and a button's click wakes the worker through a futex. */
++static bool Emscripten_ShowMessageboxFromWorker(const SDL_MessageBoxData *messageboxdata, int *buttonID)
++{
++    int32_t state[2] = { 0, 0 }; // done, button ID
++    char dialog_id[64];
++    SDL_snprintf(dialog_id, sizeof(dialog_id), "SDL3_messagebox_%u", SDL_rand_bits());
++
++    MAIN_THREAD_EM_ASM({
++        var dialog = document.createElement("dialog");
++        dialog.classList.add("SDL3_messagebox");
++        dialog.id = UTF8ToString($2);
++        var h1 = document.createElement("h1");
++        h1.innerText = UTF8ToString($0);
++        dialog.append(h1);
++        var p = document.createElement("p");
++        p.innerText = UTF8ToString($1);
++        dialog.append(p);
++        dialog.addEventListener('cancel', function(e) { e.preventDefault(); });
++        document.body.append(dialog);
++        dialog.showModal();
++    }, messageboxdata->title ? messageboxdata->title : "", messageboxdata->message ? messageboxdata->message : "", dialog_id);
++
++    for (int i = 0; i < messageboxdata->numbuttons; ++i) {
++        const SDL_MessageBoxButtonData *button = &messageboxdata->buttons[i];
++        MAIN_THREAD_EM_ASM({
++            var dialog = document.getElementById(UTF8ToString($0));
++            if (!dialog) {
++                return;
++            }
++            var state = $2 >> 2;
++            var responseId = $3;
++            var clickOnReturn = $4;
++            var clickOnEscape = $5;
++            var button = document.createElement("button");
++            button.innerText = UTF8ToString($1);
++            dialog.addEventListener('keydown', function(e) {
++                if ((clickOnReturn && e.key === "Enter") || (clickOnEscape && e.key === "Escape")) {
++                    e.preventDefault();
++                    button.click();
++                }
++            });
++            button.onclick = function(e) {
++                dialog.close();
++                dialog.remove();
++                Atomics.store(HEAP32, state + 1, responseId);
++                Atomics.store(HEAP32, state, 1);
++                Atomics.notify(HEAP32, state);
++            };
++            dialog.append(button);
++        }, dialog_id, button->text ? button->text : "", state, button->buttonID,
++           (button->flags & SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT) ? 1 : 0,
++           (button->flags & SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT) ? 1 : 0);
++    }
++
++    while (!__atomic_load_n(&state[0], __ATOMIC_ACQUIRE)) {
++        emscripten_futex_wait(&state[0], 0, INFINITY);
++    }
++    *buttonID = __atomic_load_n(&state[1], __ATOMIC_ACQUIRE);
++    return true;
++}
++#endif
++
+ static bool Emscripten_ShowMessagebox(const SDL_MessageBoxData *messageboxdata, int *buttonID) {
++#ifdef __EMSCRIPTEN_PTHREADS__
++    if (!emscripten_is_main_browser_thread()) {
++        if (messageboxdata->numbuttons > 0) {
++            return Emscripten_ShowMessageboxFromWorker(messageboxdata, buttonID);
++        }
++        MAIN_THREAD_EM_ASM({
++            alert(UTF8ToString($0) + "\n\n" + UTF8ToString($1));
++        }, messageboxdata->title ? messageboxdata->title : "", messageboxdata->message ? messageboxdata->message : "");
++        return true;
++    }
++#endif
+     if (emscripten_has_asyncify() && SDL_GetHintBoolean(SDL_HINT_EMSCRIPTEN_ASYNCIFY, true)) {
+         char dialog_background[32];
+         char dialog_color[32];
+@@ -394,6 +524,7 @@ bool Emscripten_VideoInit(SDL_VideoDevice *_this)
+     SDL_AddMouse(SDL_DEFAULT_MOUSE_ID, NULL);
+ 
+     Emscripten_RegisterGlobalEventHandlers(_this);
++    Emscripten_InitClipboard(_this);
+ 
+     // We're done!
+     return true;
+@@ -408,6 +539,7 @@ static bool Emscripten_SetDisplayMode(SDL_VideoDevice *_this, SDL_VideoDisplay *
+ static void Emscripten_VideoQuit(SDL_VideoDevice *_this)
+ {
+     Emscripten_UnregisterGlobalEventHandlers(_this);
++    Emscripten_QuitClipboard(_this);
+     Emscripten_QuitMouse();
+     Emscripten_UnlistenSystemTheme();
+     pumpevents_has_run = false;
+@@ -443,22 +575,42 @@ int Emscripten_GetPendingSwapInterval(void)
+     return pending_swap_interval;
+ }
+ 
++void Emscripten_SetCanvasSize(SDL_WindowData *wdata, int w, int h)
++{
++    // A synchronous call to the main thread, where the canvas is; the size is what the window has in pixels.
++    emscripten_set_canvas_element_size(wdata->canvas_id, w, h);
++    wdata->canvas_width = w;
++    wdata->canvas_height = h;
++}
++
+ static void Emscripten_PumpEvents(SDL_VideoDevice *_this)
+ {
++    // DOM events arrive as tasks, run by SDL_PumpEventsInternal before this.
+     if (!pumpevents_has_run) {
+         // we assume you've set a mainloop by the time you've called pumpevents, so we delay initial SetInterval changes until then.
+         // otherwise you'll get a warning on the javascript console.
+         pumpevents_has_run = true;
++#ifndef SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK
+         if (pending_swap_interval >= 0) {
+             Emscripten_GLES_SetSwapInterval(_this, pending_swap_interval);
+             pending_swap_interval = -1;
+         }
++#endif
+     }
+ }
+ 
+-EMSCRIPTEN_KEEPALIVE void requestFullscreenThroughSDL(SDL_Window *window)
++static void Emscripten_RequestFullscreen_Run(SDL_EmscriptenTask *task)
+ {
+-    SDL_SetWindowFullscreen(window, true);
++    SDL_Window *window = SDL_GetWindowFromID((SDL_WindowID)task->type);
++    if (window) {
++        SDL_SetWindowFullscreen(window, true);
++    }
++}
++
++// Main browser thread (Module.requestFullscreen): SDL's state changes on SDL's thread.
++EMSCRIPTEN_KEEPALIVE void requestFullscreenThroughSDL(SDL_WindowID windowID)
++{
++    SDL_Emscripten_Post(Emscripten_RequestFullscreen_Run, NULL, (int)windowID, NULL, 0);
+ }
+ 
+ static bool Emscripten_SetWindowFillDocument(SDL_VideoDevice *_this, SDL_Window *window, bool fill)
+@@ -507,7 +659,7 @@ static bool Emscripten_SetWindowFillDocument(SDL_VideoDevice *_this, SDL_Window
+             canvas.style.left = '0';
+         }, wdata->canvas_id);
+ 
+-        emscripten_set_canvas_element_size(wdata->canvas_id, SDL_lroundf(scaled_w), SDL_lroundf(scaled_h));
++        Emscripten_SetCanvasSize(wdata, SDL_lroundf(scaled_w), SDL_lroundf(scaled_h));
+ 
+         // set_canvas_size unsets this
+         if (wdata->pixel_ratio != 1.0f) {
+@@ -545,7 +697,7 @@ static bool Emscripten_SetWindowFillDocument(SDL_VideoDevice *_this, SDL_Window
+         window->h = wdata->non_fill_document_height;
+         const double scaled_w = SDL_floor(window->w * wdata->pixel_ratio);
+         const double scaled_h = SDL_floor(window->h * wdata->pixel_ratio);
+-        emscripten_set_canvas_element_size(wdata->canvas_id, SDL_lroundf(scaled_w), SDL_lroundf(scaled_h));
++        Emscripten_SetCanvasSize(wdata, SDL_lroundf(scaled_w), SDL_lroundf(scaled_h));
+ 
+         // if the size is not being controlled by css, we need to scale down for hidpi
+         if (!wdata->external_size && (wdata->pixel_ratio != 1.0f)) {
+@@ -599,7 +751,7 @@ static bool Emscripten_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window,
+     }
+ 
+     // set a fake size to check if there is any CSS sizing the canvas
+-    emscripten_set_canvas_element_size(wdata->canvas_id, 1, 1);
++    Emscripten_SetCanvasSize(wdata, 1, 1);
+     emscripten_get_element_css_size(wdata->canvas_id, &css_w, &css_h);
+ 
+     wdata->external_size = SDL_floor(css_w) != 1 || SDL_floor(css_h) != 1;
+@@ -629,7 +781,18 @@ static bool Emscripten_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window,
+         Module['requestFullscreen'] = function(lockPointer, resizeCanvas) {
+             _requestFullscreenThroughSDL($0);
+         };
+-    }, window);
++    }, window->id);
++
++    // ikvm-wasm: tell the page (it may want to wait for the first frame, see SDL_Emscripten_GetFrameCount).
++    MAIN_THREAD_ASYNC_EM_ASM({
++        if (typeof(Module['sdlOnWindowCreated']) === 'function') {
++            try {
++                Module['sdlOnWindowCreated']($0, document.querySelector(UTF8ToString($1)));
++            } catch (e) {
++                console.error(e);
++            }
++        }
++    }, window->id, wdata->canvas_id);
+ 
+     // Ensure various things are added to the window's properties
+     SDL_SetStringProperty(window->props, SDL_PROP_WINDOW_EMSCRIPTEN_CANVAS_ID_STRING, wdata->canvas_id);
+@@ -652,11 +815,24 @@ static void Emscripten_SetWindowSize(SDL_VideoDevice *_this, SDL_Window *window)
+             return;  // canvas size is being dictated by the browser window size, refuse request.
+         }
+ 
++        /* ikvm-wasm: the page sizes the canvas with CSS: keep the size it has. Setting the backing store to the
++         * requested size would leave it at odds with what is shown until the page resized it again. */
++        if (data->external_size) {
++            double css_w = window->w, css_h = window->h;
++            emscripten_get_element_css_size(data->canvas_id, &css_w, &css_h);
++            if (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) {
++                data->pixel_ratio = emscripten_get_device_pixel_ratio();
++            }
++            Emscripten_SetCanvasSize(data, SDL_lroundf(css_w * data->pixel_ratio), SDL_lroundf(css_h * data->pixel_ratio));
++            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, SDL_lroundf(css_w), SDL_lroundf(css_h));
++            return;
++        }
++
+         // update pixel ratio
+         if (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) {
+             data->pixel_ratio = emscripten_get_device_pixel_ratio();
+         }
+-        emscripten_set_canvas_element_size(data->canvas_id, SDL_lroundf(window->pending.w * data->pixel_ratio), SDL_lroundf(window->pending.h * data->pixel_ratio));
++        Emscripten_SetCanvasSize(data, SDL_lroundf(window->pending.w * data->pixel_ratio), SDL_lroundf(window->pending.h * data->pixel_ratio));
+ 
+         // scale canvas down
+         if (!data->external_size && data->pixel_ratio != 1.0f) {
+@@ -674,6 +850,13 @@ static void Emscripten_GetWindowSizeInPixels(SDL_VideoDevice *_this, SDL_Window
+         data = window->internal;
+         *w = SDL_lroundf(window->w * data->pixel_ratio);
+         *h = SDL_lroundf(window->h * data->pixel_ratio);
++        /* The canvas's backing store, when SDL set it for the current size: it can differ from the rounded
++         * window size by a pixel (a fractional CSS size), and a GL or Vulkan surface has to match the canvas. */
++        if (data->canvas_width > 1 && data->canvas_height > 1 &&
++            SDL_abs(data->canvas_width - *w) <= 2 && SDL_abs(data->canvas_height - *h) <= 2) {
++            *w = data->canvas_width;
++            *h = data->canvas_height;
++        }
+     }
+ }
+ 
+@@ -688,8 +871,12 @@ static void Emscripten_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
+ 
+         Emscripten_UnregisterEventHandlers(data);
+ 
++#ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK
++        Emscripten_Wink_DestroyWindow(_this, window);
++#endif
++
+         // We can't destroy the canvas, so resize it to zero instead
+-        emscripten_set_canvas_element_size(data->canvas_id, 0, 0);
++        Emscripten_SetCanvasSize(data, 0, 0);
+         if (data->pixel_ratio != 1.0f) {
+             emscripten_set_element_css_size(data->canvas_id, 1, 1);
+         }
+diff --git a/src/video/emscripten/SDL_emscriptenvideo.h b/src/video/emscripten/SDL_emscriptenvideo.h
+index 319962a0e..7dd65aacf 100644
+--- a/src/video/emscripten/SDL_emscriptenvideo.h
++++ b/src/video/emscripten/SDL_emscriptenvideo.h
+@@ -52,10 +52,24 @@ struct SDL_WindowData
+     bool has_pointer_lock;
+ 
+     bool mouse_focus_loss_pending;
++
++    // The canvas's backing size as SDL last set it (Emscripten_SetCanvasSize).
++    int canvas_width;
++    int canvas_height;
++
++#ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK
++    // mesa-wink's surface on this window's canvas, its size, and the swap interval it was given.
++    struct wink_surface *wink_surface;
++    int wink_width;
++    int wink_height;
++    int wink_interval;
++#endif
+ };
+ 
+ extern SDL_Window *Emscripten_fill_document_window;
+ 
++void Emscripten_SetCanvasSize(SDL_WindowData *wdata, int w, int h);
++
+ bool Emscripten_ShouldSetSwapInterval(int interval);
+ int Emscripten_GetPendingSwapInterval(void);
+ 
+diff --git a/src/core/emscripten/SDL_emscriptentask.c b/src/core/emscripten/SDL_emscriptentask.c
+new file mode 100644
+index 000000000..0e0ca7184
+--- /dev/null
++++ b/src/core/emscripten/SDL_emscriptentask.c
+@@ -0,0 +1,196 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "SDL_internal.h"
++
++#ifdef SDL_PLATFORM_EMSCRIPTEN
++
++#include <limits.h>
++#include <emscripten/emscripten.h>
++#include <emscripten/threading.h>
++#ifdef __EMSCRIPTEN_PTHREADS__
++#include <emscripten/proxying.h>
++#endif
++
++#include "SDL_emscriptentask.h"
++
++// LIFO of posted tasks, pushed with compare-and-swap; the drain reverses it.
++static SDL_EmscriptenTask *SDL_Emscripten_task_head;
++// Bumped on every post and wakeup: the word a waiting SDL thread sleeps on.
++static Uint32 SDL_Emscripten_wake_seq;
++
++#define TASK_HEADER_SIZE ((sizeof(SDL_EmscriptenTask) + 7) & ~(size_t)7)
++
++SDL_EmscriptenTask *SDL_Emscripten_AllocTask(SDL_EmscriptenTaskFunc run, void *userdata, int type, const void *payload, size_t size)
++{
++    SDL_EmscriptenTask *task = (SDL_EmscriptenTask *)SDL_malloc(TASK_HEADER_SIZE + size);
++    if (!task) {
++        return NULL;
++    }
++    task->next = NULL;
++    task->run = run;
++    task->userdata = userdata;
++    task->type = type;
++    task->size = (int)size;
++    if (size > 0) {
++        if (payload) {
++            SDL_memcpy(SDL_EMSCRIPTEN_TASK_PAYLOAD(task), payload, size);
++        } else {
++            SDL_memset(SDL_EMSCRIPTEN_TASK_PAYLOAD(task), 0, size);
++        }
++    }
++    return task;
++}
++
++static void SDL_Emscripten_Wake(void)
++{
++    __atomic_add_fetch(&SDL_Emscripten_wake_seq, 1, __ATOMIC_SEQ_CST);
++#ifdef __EMSCRIPTEN_PTHREADS__
++    emscripten_futex_wake(&SDL_Emscripten_wake_seq, INT_MAX);
++#endif
++}
++
++void SDL_Emscripten_PostTask(SDL_EmscriptenTask *task)
++{
++    SDL_EmscriptenTask *old = __atomic_load_n(&SDL_Emscripten_task_head, __ATOMIC_RELAXED);
++    do {
++        task->next = old;
++    } while (!__atomic_compare_exchange_n(&SDL_Emscripten_task_head, &old, task, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
++    SDL_Emscripten_Wake();
++}
++
++bool SDL_Emscripten_Post(SDL_EmscriptenTaskFunc run, void *userdata, int type, const void *payload, size_t size)
++{
++    SDL_EmscriptenTask *task = SDL_Emscripten_AllocTask(run, userdata, type, payload, size);
++    if (!task) {
++        return false;
++    }
++    SDL_Emscripten_PostTask(task);
++    return true;
++}
++
++void SDL_Emscripten_WakeTasks(void)
++{
++    SDL_Emscripten_Wake();
++}
++
++// The SDL thread's own FIFO of tasks taken from the LIFO and not yet run.
++static SDL_EmscriptenTask *SDL_Emscripten_taken_head;
++static SDL_EmscriptenTask **SDL_Emscripten_taken_tail = &SDL_Emscripten_taken_head;
++
++static void SDL_Emscripten_TakeTasks(void)
++{
++    // Take the whole list, reverse it into posting order, and append it to the FIFO.
++    SDL_EmscriptenTask *list = __atomic_exchange_n(&SDL_Emscripten_task_head, NULL, __ATOMIC_ACQUIRE);
++    SDL_EmscriptenTask *ordered = NULL;
++    SDL_EmscriptenTask *last = list;
++    while (list) {
++        SDL_EmscriptenTask *next = list->next;
++        list->next = ordered;
++        ordered = list;
++        list = next;
++    }
++    if (ordered) {
++        *SDL_Emscripten_taken_tail = ordered;
++        SDL_Emscripten_taken_tail = &last->next;
++    }
++}
++
++static void SDL_Emscripten_RunSystemQueue(void)
++{
++#ifdef __EMSCRIPTEN_PTHREADS__
++    // Work emscripten itself proxied to this thread (it never returns to its event loop to run it).
++    if (!emscripten_is_main_browser_thread()) {
++        emscripten_proxy_execute_queue(emscripten_proxy_get_system_queue());
++    }
++#endif
++}
++
++void SDL_Emscripten_PumpTasks(void)
++{
++    SDL_Emscripten_RunSystemQueue();
++    SDL_Emscripten_TakeTasks();
++
++    // Detach what was taken: tasks run here may post more (those wait for the next pump, so one
++    // pump is bounded), or cancel others, which then come off the FIFO this loop walks.
++    while (SDL_Emscripten_taken_head) {
++        SDL_EmscriptenTask *task = SDL_Emscripten_taken_head;
++        SDL_Emscripten_taken_head = task->next;
++        if (!SDL_Emscripten_taken_head) {
++            SDL_Emscripten_taken_tail = &SDL_Emscripten_taken_head;
++        }
++        if (task->run) {
++            task->run(task);
++        }
++        SDL_free(task);
++    }
++}
++
++void SDL_Emscripten_CancelTasks(void *userdata)
++{
++    SDL_Emscripten_TakeTasks();
++    SDL_EmscriptenTask **link = &SDL_Emscripten_taken_head;
++    SDL_Emscripten_taken_tail = &SDL_Emscripten_taken_head;
++    while (*link) {
++        SDL_EmscriptenTask *task = *link;
++        if (task->userdata == userdata) {
++            *link = task->next;
++            SDL_free(task);
++        } else {
++            link = &task->next;
++            SDL_Emscripten_taken_tail = link;
++        }
++    }
++}
++
++int SDL_Emscripten_WaitTasks(Sint64 timeoutNS)
++{
++#ifdef __EMSCRIPTEN_PTHREADS__
++    if (emscripten_is_main_browser_thread()) {
++        return __atomic_load_n(&SDL_Emscripten_task_head, __ATOMIC_ACQUIRE) != NULL;
++    }
++    const double deadline = (timeoutNS < 0) ? 0.0 : emscripten_get_now() + (double)timeoutNS / 1000000.0;
++    for (;;) {
++        // Read the word before testing, so a post between the test and the wait makes the wait return at once.
++        const Uint32 seq = __atomic_load_n(&SDL_Emscripten_wake_seq, __ATOMIC_ACQUIRE);
++        SDL_Emscripten_RunSystemQueue();
++        if (SDL_Emscripten_taken_head || __atomic_load_n(&SDL_Emscripten_task_head, __ATOMIC_ACQUIRE)) {
++            return 1;
++        }
++        double slice = 16.0; // proxied system-queue work does not wake a pthread's futex: look again at least this often
++        if (timeoutNS >= 0) {
++            const double left = deadline - emscripten_get_now();
++            if (left <= 0.0) {
++                return 0;
++            }
++            slice = SDL_min(slice, left);
++        }
++        emscripten_futex_wait(&SDL_Emscripten_wake_seq, seq, slice);
++        if (__atomic_load_n(&SDL_Emscripten_wake_seq, __ATOMIC_ACQUIRE) != seq) {
++            return 1;
++        }
++    }
++#else
++    // Single-threaded: nothing can post while we block, and blocking would stall the page.
++    return __atomic_load_n(&SDL_Emscripten_task_head, __ATOMIC_ACQUIRE) != NULL;
++#endif
++}
++
++#endif // SDL_PLATFORM_EMSCRIPTEN
+diff --git a/src/core/emscripten/SDL_emscriptentask.h b/src/core/emscripten/SDL_emscriptentask.h
+new file mode 100644
+index 000000000..683f67f32
+--- /dev/null
++++ b/src/core/emscripten/SDL_emscriptentask.h
+@@ -0,0 +1,72 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "SDL_internal.h"
++
++#ifndef SDL_emscriptentask_h_
++#define SDL_emscriptentask_h_
++
++#ifdef SDL_PLATFORM_EMSCRIPTEN
++
++/* ikvm-wasm: browser events reach SDL's thread through this queue.
++ *
++ * The thread that calls SDL may be a pthread that never returns to the
++ * JavaScript event loop (a game loop), so nothing may be delivered by
++ * proxying work into that thread's mailbox. DOM handlers run on the main
++ * browser thread instead, copy what they need into a task, and post it here;
++ * the SDL thread runs the tasks in order when it pumps events. Posting is
++ * lock-free and may happen from any thread, the main browser thread included.
++ */
++
++typedef struct SDL_EmscriptenTask SDL_EmscriptenTask;
++typedef void (*SDL_EmscriptenTaskFunc)(SDL_EmscriptenTask *task);
++
++struct SDL_EmscriptenTask
++{
++    SDL_EmscriptenTask *next;
++    SDL_EmscriptenTaskFunc run;     // on the SDL thread; the queue frees the task afterwards
++    void *userdata;
++    int type;
++    int size;                       // bytes of payload
++    // payload follows, 8-byte aligned
++};
++
++#define SDL_EMSCRIPTEN_TASK_PAYLOAD(task) ((void *)((char *)(task) + ((sizeof(SDL_EmscriptenTask) + 7) & ~7)))
++
++// Any thread. Copies `size` bytes of `payload` (may be NULL) after the header.
++extern SDL_EmscriptenTask *SDL_Emscripten_AllocTask(SDL_EmscriptenTaskFunc run, void *userdata, int type, const void *payload, size_t size);
++// Any thread. Takes ownership of the task and wakes the SDL thread.
++extern void SDL_Emscripten_PostTask(SDL_EmscriptenTask *task);
++// Any thread. Allocate and post in one step; returns false if out of memory.
++extern bool SDL_Emscripten_Post(SDL_EmscriptenTaskFunc run, void *userdata, int type, const void *payload, size_t size);
++
++// SDL thread: run emscripten's own work proxied to this thread, then every posted task.
++extern void SDL_Emscripten_PumpTasks(void);
++// SDL thread: drop pending tasks whose userdata is `userdata` (a window going away).
++extern void SDL_Emscripten_CancelTasks(void *userdata);
++// SDL thread: block until a task is posted, a wakeup is sent, or timeoutNS passes (-1: forever).
++// Returns 1 if woken by a task or wakeup, 0 on timeout. Never returns to the JS event loop.
++extern int SDL_Emscripten_WaitTasks(Sint64 timeoutNS);
++// Any thread: make a pending SDL_Emscripten_WaitTasks return.
++extern void SDL_Emscripten_WakeTasks(void);
++
++#endif // SDL_PLATFORM_EMSCRIPTEN
++
++#endif // SDL_emscriptentask_h_
+diff --git a/src/video/emscripten/SDL_emscriptenclipboard.c b/src/video/emscripten/SDL_emscriptenclipboard.c
+new file mode 100644
+index 000000000..d37af34c0
+--- /dev/null
++++ b/src/video/emscripten/SDL_emscriptenclipboard.c
+@@ -0,0 +1,131 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "SDL_internal.h"
++
++#ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN
++
++#include <emscripten/emscripten.h>
++
++#include "SDL_emscriptenvideo.h"
++#include "SDL_emscriptenclipboard.h"
++#include "../../core/emscripten/SDL_emscriptentask.h"
++#include "../../events/SDL_clipboardevents_c.h"
++
++/* ikvm-wasm: the browser's clipboard, as far as a page can have it without a permission prompt.
++ *
++ * Reading: navigator.clipboard.readText() prompts and is asynchronous, so the text comes from paste events instead
++ * (the keyboard code lets Ctrl/Cmd+V through and delivers the key after the paste event), cached here.
++ * Writing: navigator.clipboard.writeText(), which needs no prompt in a focused page, and the cache. */
++
++static SDL_SpinLock Emscripten_clipboard_lock;
++static char *Emscripten_clipboard_text;
++
++static void Emscripten_ReplaceClipboardCache(const char *text)
++{
++    char *copy = text ? SDL_strdup(text) : NULL;
++    SDL_LockSpinlock(&Emscripten_clipboard_lock);
++    char *old = Emscripten_clipboard_text;
++    Emscripten_clipboard_text = copy;
++    SDL_UnlockSpinlock(&Emscripten_clipboard_lock);
++    SDL_free(old);
++}
++
++static void Emscripten_ClipboardPasted_Run(SDL_EmscriptenTask *task)
++{
++    Emscripten_ReplaceClipboardCache((const char *)SDL_EMSCRIPTEN_TASK_PAYLOAD(task));
++    SDL_SendClipboardUpdate(false, NULL, 0);
++}
++
++// Main browser thread: the page received a paste.
++EMSCRIPTEN_KEEPALIVE void Emscripten_QueueClipboardPaste(const char *text)
++{
++    SDL_Emscripten_Post(Emscripten_ClipboardPasted_Run, NULL, 0, text, SDL_strlen(text) + 1);
++}
++
++EM_JS_DEPS(sdlclipboard, "$stringToNewUTF8,$UTF8ToString");
++
++void Emscripten_InitClipboard(SDL_VideoDevice *_this)
++{
++    MAIN_THREAD_EM_ASM({
++        var SDL3 = Module['SDL3'];
++        if (SDL3.eventHandlerPaste) {
++            return;
++        }
++        SDL3.eventHandlerPaste = function(event) {
++            var data = event.clipboardData || window.clipboardData;
++            if (!data) {
++                return;
++            }
++            var text = data.getData('text/plain');
++            if (typeof(text) !== 'string') {
++                return;
++            }
++            var ptr = stringToNewUTF8(text);
++            _Emscripten_QueueClipboardPaste(ptr);
++            _free(ptr);
++        };
++        document.addEventListener('paste', SDL3.eventHandlerPaste);
++    });
++}
++
++void Emscripten_QuitClipboard(SDL_VideoDevice *_this)
++{
++    MAIN_THREAD_EM_ASM({
++        var SDL3 = Module['SDL3'];
++        if (SDL3.eventHandlerPaste) {
++            document.removeEventListener('paste', SDL3.eventHandlerPaste);
++            SDL3.eventHandlerPaste = undefined;
++        }
++    });
++    Emscripten_ReplaceClipboardCache(NULL);
++}
++
++bool Emscripten_SetClipboardText(SDL_VideoDevice *_this, const char *text)
++{
++    Emscripten_ReplaceClipboardCache(text);
++    MAIN_THREAD_EM_ASM({
++        var text = UTF8ToString($0);
++        if (navigator.clipboard && navigator.clipboard.writeText) {
++            navigator.clipboard.writeText(text).catch(function(e) {
++                console.warn('SDL: clipboard write failed: ' + e);
++            });
++        }
++    }, text ? text : "");
++    return true;
++}
++
++char *Emscripten_GetClipboardText(SDL_VideoDevice *_this)
++{
++    SDL_LockSpinlock(&Emscripten_clipboard_lock);
++    char *text = SDL_strdup(Emscripten_clipboard_text ? Emscripten_clipboard_text : "");
++    SDL_UnlockSpinlock(&Emscripten_clipboard_lock);
++    return text;
++}
++
++bool Emscripten_HasClipboardText(SDL_VideoDevice *_this)
++{
++    SDL_LockSpinlock(&Emscripten_clipboard_lock);
++    const bool has = Emscripten_clipboard_text && *Emscripten_clipboard_text;
++    SDL_UnlockSpinlock(&Emscripten_clipboard_lock);
++    return has;
++}
++
++#endif // SDL_VIDEO_DRIVER_EMSCRIPTEN
+diff --git a/src/video/emscripten/SDL_emscriptenclipboard.h b/src/video/emscripten/SDL_emscriptenclipboard.h
+new file mode 100644
+index 000000000..92ab1033a
+--- /dev/null
++++ b/src/video/emscripten/SDL_emscriptenclipboard.h
+@@ -0,0 +1,34 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "SDL_internal.h"
++
++#ifndef SDL_emscriptenclipboard_h_
++#define SDL_emscriptenclipboard_h_
++
++#include "../SDL_sysvideo.h"
++
++extern void Emscripten_InitClipboard(SDL_VideoDevice *_this);
++extern void Emscripten_QuitClipboard(SDL_VideoDevice *_this);
++extern bool Emscripten_SetClipboardText(SDL_VideoDevice *_this, const char *text);
++extern char *Emscripten_GetClipboardText(SDL_VideoDevice *_this);
++extern bool Emscripten_HasClipboardText(SDL_VideoDevice *_this);
++
++#endif // SDL_emscriptenclipboard_h_
+diff --git a/src/video/emscripten/SDL_emscriptenwink.c b/src/video/emscripten/SDL_emscriptenwink.c
+new file mode 100644
+index 000000000..3d224928b
+--- /dev/null
++++ b/src/video/emscripten/SDL_emscriptenwink.c
+@@ -0,0 +1,448 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "SDL_internal.h"
++
++#if defined(SDL_VIDEO_DRIVER_EMSCRIPTEN) && defined(SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK)
++
++#include <emscripten/emscripten.h>
++#include <emscripten/threading.h>
++
++#include <wink.h>
++
++#define VK_NO_PROTOTYPES
++#include "../khronos/vulkan/vulkan.h"
++
++#include "SDL_emscriptenvideo.h"
++#include "SDL_emscriptenwink.h"
++
++// Presented frames, GL swaps and Vulkan presents alike: the page reads it for an FPS counter or to wait for a first frame.
++static Uint32 Emscripten_Wink_frame_count;
++
++EMSCRIPTEN_KEEPALIVE Uint32 SDL_Emscripten_GetFrameCount(void)
++{
++    return __atomic_load_n(&Emscripten_Wink_frame_count, __ATOMIC_RELAXED);
++}
++
++// SDL_GL_SetSwapInterval's value: 1 (wait for the display) until the application says otherwise.
++static int Emscripten_Wink_swap_interval = 1;
++
++static void Emscripten_Wink_CountFrame(void)
++{
++    __atomic_add_fetch(&Emscripten_Wink_frame_count, 1, __ATOMIC_RELAXED);
++}
++
++static bool Emscripten_Wink_Init(void)
++{
++    wink_init_attribs attribs;
++    wink_init_attribs_default(&attribs);
++#ifdef __EMSCRIPTEN_PTHREADS__
++    /* A worker never touches WebGPU and never needs JSPI: GL and Vulkan run on the main browser thread. Ignored by
++     * wink when this already is the main thread. Calling wink_init again (from any worker) is a no-op. */
++    attribs.flags |= WINK_INIT_GL_ON_MAIN_THREAD;
++#endif
++    const int status = wink_init(&attribs);
++    if (status != WINK_OK) {
++        return SDL_SetError("wink_init: %s", wink_status_string(status));
++    }
++    return true;
++}
++
++/* ---------------------------------------------------------------------- */
++/* OpenGL */
++
++bool Emscripten_Wink_GL_LoadLibrary(SDL_VideoDevice *_this, const char *path)
++{
++    // There is no library: wink is linked in, and makes no gl* symbol of its own.
++    _this->gl_allow_no_surface = true;
++    return Emscripten_Wink_Init();
++}
++
++void Emscripten_Wink_GL_UnloadLibrary(SDL_VideoDevice *_this)
++{
++}
++
++SDL_FunctionPointer Emscripten_Wink_GL_GetProcAddress(SDL_VideoDevice *_this, const char *proc)
++{
++    return (SDL_FunctionPointer)wink_get_proc_address(proc);
++}
++
++/* GLX's and EGL's lookups, for libraries that find GL through them by name (LWJGL's GL.create() looks for
++ * glXGetProcAddress in "libGL.so.1"): the same dispatch stubs SDL_GL_GetProcAddress returns. */
++SDL_DECLSPEC SDL_FunctionPointer glXGetProcAddress(const unsigned char *name);
++SDL_DECLSPEC SDL_FunctionPointer glXGetProcAddressARB(const unsigned char *name);
++SDL_DECLSPEC SDL_FunctionPointer eglGetProcAddress(const char *name);
++
++SDL_FunctionPointer glXGetProcAddress(const unsigned char *name)
++{
++    return (SDL_FunctionPointer)wink_get_proc_address((const char *)name);
++}
++
++SDL_FunctionPointer glXGetProcAddressARB(const unsigned char *name)
++{
++    return (SDL_FunctionPointer)wink_get_proc_address((const char *)name);
++}
++
++SDL_FunctionPointer eglGetProcAddress(const char *name)
++{
++    return (SDL_FunctionPointer)wink_get_proc_address(name);
++}
++
++static int Emscripten_Wink_DepthBits(int requested)
++{
++    if (requested <= 0) {
++        return 0;
++    } else if (requested <= 16) {
++        return 16;
++    } else if (requested <= 24) {
++        return 24;
++    }
++    return 32;
++}
++
++static wink_surface *Emscripten_Wink_GetSurface(SDL_VideoDevice *_this, SDL_Window *window)
++{
++    SDL_WindowData *data = window->internal;
++    if (data->wink_surface) {
++        return data->wink_surface;
++    }
++
++    int w = 0, h = 0;
++    SDL_GetWindowSizeInPixels(window, &w, &h);
++
++    wink_surface_attribs attribs;
++    wink_surface_attribs_default(&attribs);
++    attribs.canvas = data->canvas_id;
++    attribs.width = SDL_max(w, 1);
++    attribs.height = SDL_max(h, 1);
++    attribs.alpha_bits = (_this->gl_config.alpha_size > 0) ? 8 : 0;
++    attribs.depth_bits = (uint8_t)Emscripten_Wink_DepthBits(_this->gl_config.depth_size);
++    attribs.stencil_bits = (_this->gl_config.stencil_size > 0) ? 8 : 0;
++    attribs.samples = 0; // wink has no multisampled default framebuffer
++    attribs.srgb = (_this->gl_config.framebuffer_srgb_capable > 0) ? 1 : 0;
++    attribs.manage_canvas_size = 0; // SDL sizes the canvas element
++    attribs.opaque = (window->flags & SDL_WINDOW_TRANSPARENT) ? 0 : 1;
++
++    int status = WINK_OK;
++    wink_surface *surface = wink_surface_create(&attribs, &status);
++    if (!surface && status == WINK_ERROR_BAD_ATTRIBUTE && attribs.depth_bits == 32) {
++        // A depth/stencil format the device lacks: the 24-bit ones are always there.
++        attribs.depth_bits = 24;
++        surface = wink_surface_create(&attribs, &status);
++    }
++    if (!surface) {
++        SDL_SetError("wink_surface_create(%s): %s", data->canvas_id, wink_status_string(status));
++        return NULL;
++    }
++    data->wink_surface = surface;
++    data->wink_width = attribs.width;
++    data->wink_height = attribs.height;
++    data->wink_interval = -2; // not yet given to wink
++    return surface;
++}
++
++// Follow the window's pixel size: resized here, on the thread that renders, never from the main thread.
++static void Emscripten_Wink_SyncSurfaceSize(SDL_Window *window)
++{
++    SDL_WindowData *data = window->internal;
++    if (!data || !data->wink_surface) {
++        return;
++    }
++    int w = 0, h = 0;
++    SDL_GetWindowSizeInPixels(window, &w, &h);
++    w = SDL_max(w, 1);
++    h = SDL_max(h, 1);
++    if (w != data->wink_width || h != data->wink_height) {
++        if (wink_surface_resize(data->wink_surface, w, h) == WINK_OK) {
++            data->wink_width = w;
++            data->wink_height = h;
++        }
++    }
++}
++
++// SDL_WINK_CONTEXT: "compat" (default) answers any desktop GL request with the highest compatibility-profile
++// context, which is what the GLFW port has always done; "requested" forwards the version and profile as asked.
++static bool Emscripten_Wink_ForwardRequestedVersion(void)
++{
++    const char *policy = SDL_GetHint("SDL_WINK_CONTEXT");
++    if (!policy || !*policy) {
++        policy = SDL_getenv("SDL_WINK_CONTEXT");
++    }
++    return policy && SDL_strcasecmp(policy, "requested") == 0;
++}
++
++SDL_GLContext Emscripten_Wink_GL_CreateContext(SDL_VideoDevice *_this, SDL_Window *window)
++{
++    if (!Emscripten_Wink_Init()) {
++        return NULL;
++    }
++    wink_surface *surface = Emscripten_Wink_GetSurface(_this, window);
++    if (!surface) {
++        return NULL;
++    }
++
++    wink_context_attribs attribs;
++    wink_context_attribs_default(&attribs);
++    const int profile = _this->gl_config.profile_mask;
++    if (profile & SDL_GL_CONTEXT_PROFILE_ES) {
++        attribs.api = WINK_API_OPENGL_ES;
++        attribs.major = _this->gl_config.major_version;
++        attribs.minor = _this->gl_config.minor_version;
++    } else if (Emscripten_Wink_ForwardRequestedVersion()) {
++        attribs.api = (profile & SDL_GL_CONTEXT_PROFILE_CORE) ? WINK_API_OPENGL_CORE : WINK_API_OPENGL_COMPAT;
++        attribs.major = _this->gl_config.major_version;
++        attribs.minor = _this->gl_config.minor_version;
++    } else {
++        attribs.api = WINK_API_OPENGL_COMPAT;
++        attribs.major = 0; // the highest the device allows
++        attribs.minor = 0;
++    }
++
++    const int flags = _this->gl_config.flags;
++    if (flags & SDL_GL_CONTEXT_DEBUG_FLAG) {
++        attribs.flags |= WINK_CONTEXT_DEBUG;
++    }
++    if ((flags & SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG) && attribs.api == WINK_API_OPENGL_CORE) {
++        attribs.flags |= WINK_CONTEXT_FORWARD_COMPATIBLE;
++    }
++    if (flags & SDL_GL_CONTEXT_ROBUST_ACCESS_FLAG) {
++        attribs.flags |= WINK_CONTEXT_ROBUST_ACCESS;
++    }
++    if (_this->gl_config.reset_notification == SDL_GL_CONTEXT_RESET_LOSE_CONTEXT) {
++        attribs.flags |= WINK_CONTEXT_LOSE_ON_RESET;
++    }
++    if (_this->gl_config.no_error) {
++        attribs.flags |= WINK_CONTEXT_NO_ERROR;
++    }
++    if (_this->gl_config.release_behavior == SDL_GL_CONTEXT_RELEASE_BEHAVIOR_NONE) {
++        attribs.flags |= WINK_CONTEXT_RELEASE_NONE;
++    }
++    if (_this->gl_config.share_with_current_context) {
++        attribs.share = wink_get_current_context();
++    }
++
++    int status = WINK_OK;
++    wink_context *context = wink_context_create(&attribs, &status);
++    if (!context) {
++        SDL_SetError("wink_context_create: %s", wink_status_string(status));
++        return NULL;
++    }
++
++    // SDL takes a new context to be current.
++    Emscripten_Wink_SyncSurfaceSize(window);
++    status = wink_make_current(context, surface, surface);
++    if (status != WINK_OK) {
++        wink_context_destroy(context);
++        SDL_SetError("wink_make_current: %s", wink_status_string(status));
++        return NULL;
++    }
++    return (SDL_GLContext)context;
++}
++
++bool Emscripten_Wink_GL_MakeCurrent(SDL_VideoDevice *_this, SDL_Window *window, SDL_GLContext context)
++{
++    wink_surface *surface = NULL;
++    if (context && window) {
++        surface = Emscripten_Wink_GetSurface(_this, window);
++        if (!surface) {
++            return false;
++        }
++        Emscripten_Wink_SyncSurfaceSize(window);
++    }
++    const int status = wink_make_current((wink_context *)context, surface, surface);
++    if (status != WINK_OK) {
++        return SDL_SetError("wink_make_current: %s", wink_status_string(status));
++    }
++    return true;
++}
++
++bool Emscripten_Wink_GL_SetSwapInterval(SDL_VideoDevice *_this, int interval)
++{
++    // Adaptive vsync (-1) has no meaning here: present every frame.
++    Emscripten_Wink_swap_interval = (interval < 0) ? 1 : interval;
++    return true;
++}
++
++bool Emscripten_Wink_GL_GetSwapInterval(SDL_VideoDevice *_this, int *interval)
++{
++    *interval = Emscripten_Wink_swap_interval;
++    return true;
++}
++
++bool Emscripten_Wink_GL_SwapWindow(SDL_VideoDevice *_this, SDL_Window *window)
++{
++    SDL_WindowData *data = window->internal;
++    if (!data || !data->wink_surface) {
++        return SDL_SetError("The window has no GL surface");
++    }
++    Emscripten_Wink_SyncSurfaceSize(window);
++
++    const int interval = Emscripten_Wink_swap_interval;
++    if (interval != data->wink_interval) {
++        // 0: don't wait for the display. In remote mode the main thread paces the frames, and this never yields.
++        wink_swap_interval(data->wink_surface, interval == 0 ? WINK_SWAP_UNPACED : interval);
++        data->wink_interval = interval;
++    }
++
++    const int status = wink_swap_buffers(data->wink_surface);
++    Emscripten_Wink_CountFrame();
++    if (status != WINK_OK) {
++        return SDL_SetError("wink_swap_buffers: %s", wink_status_string(status));
++    }
++    return true;
++}
++
++bool Emscripten_Wink_GL_DestroyContext(SDL_VideoDevice *_this, SDL_GLContext context)
++{
++    if (wink_get_current_context() == (wink_context *)context) {
++        wink_make_current(NULL, NULL, NULL);
++    }
++    wink_context_destroy((wink_context *)context);
++    return true;
++}
++
++void Emscripten_Wink_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
++{
++    SDL_WindowData *data = window->internal;
++    if (!data || !data->wink_surface) {
++        return;
++    }
++    if (wink_get_current_surface() == data->wink_surface) {
++        // Keep the context current, without a default framebuffer.
++        wink_make_current(wink_get_current_context(), NULL, NULL);
++    }
++    wink_surface_destroy(data->wink_surface);
++    data->wink_surface = NULL;
++}
++
++/* ---------------------------------------------------------------------- */
++/* Vulkan: wvk, wink's Vulkan driver. There is no loader; everything comes from wink_vk_get_instance_proc_addr. */
++
++static PFN_vkQueuePresentKHR Emscripten_Wink_vkQueuePresentKHR_next;
++static PFN_vkGetDeviceProcAddr Emscripten_Wink_vkGetDeviceProcAddr_next;
++
++static VKAPI_ATTR VkResult VKAPI_CALL Emscripten_Wink_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
++{
++    const VkResult result = Emscripten_Wink_vkQueuePresentKHR_next(queue, pPresentInfo);
++    Emscripten_Wink_CountFrame();
++    return result;
++}
++
++static PFN_vkVoidFunction Emscripten_Wink_InterceptVulkan(const char *name, PFN_vkVoidFunction function);
++
++static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Emscripten_Wink_vkGetDeviceProcAddr(VkDevice device, const char *pName)
++{
++    return Emscripten_Wink_InterceptVulkan(pName, Emscripten_Wink_vkGetDeviceProcAddr_next(device, pName));
++}
++
++SDL_DECLSPEC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *pName);
++
++static PFN_vkVoidFunction Emscripten_Wink_InterceptVulkan(const char *name, PFN_vkVoidFunction function)
++{
++    if (!function || !name) {
++        return function;
++    }
++    // wink hands out one function per name (remote mode wraps them per name, too), so one saved pointer serves every device.
++    if (SDL_strcmp(name, "vkQueuePresentKHR") == 0) {
++        Emscripten_Wink_vkQueuePresentKHR_next = (PFN_vkQueuePresentKHR)function;
++        return (PFN_vkVoidFunction)Emscripten_Wink_vkQueuePresentKHR;
++    } else if (SDL_strcmp(name, "vkGetDeviceProcAddr") == 0) {
++        Emscripten_Wink_vkGetDeviceProcAddr_next = (PFN_vkGetDeviceProcAddr)function;
++        return (PFN_vkVoidFunction)Emscripten_Wink_vkGetDeviceProcAddr;
++    } else if (SDL_strcmp(name, "vkGetInstanceProcAddr") == 0) {
++        return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
++    }
++    return function;
++}
++
++/* The loader's one export, for libraries that find Vulkan by name (LWJGL's VK.create() looks for it in
++ * "libvulkan.so.1"). wink exports no vk* symbol, so nothing else in the link defines it. */
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *pName)
++{
++    /* Remote mode is decided by wink_init on the calling thread, before the first entrypoint is handed out: without
++     * it, Vulkan would run on this worker and need JSPI. */
++    if (!Emscripten_Wink_Init()) {
++        return NULL;
++    }
++    return Emscripten_Wink_InterceptVulkan(pName, (PFN_vkVoidFunction)wink_vk_get_instance_proc_addr(instance, pName));
++}
++
++bool Emscripten_Wink_Vulkan_LoadLibrary(SDL_VideoDevice *_this, const char *path)
++{
++    if (_this->vulkan_config.loader_handle) {
++        return true;
++    }
++    if (!Emscripten_Wink_Init()) {
++        return false;
++    }
++    if (!wink_vk_get_instance_proc_addr(NULL, "vkCreateInstance")) {
++        return SDL_SetError("wink was built without its Vulkan driver");
++    }
++    _this->vulkan_config.vkGetInstanceProcAddr = (SDL_FunctionPointer)vkGetInstanceProcAddr;
++    _this->vulkan_config.vkEnumerateInstanceExtensionProperties =
++        (SDL_FunctionPointer)vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
++    SDL_strlcpy(_this->vulkan_config.loader_path, "wink", SDL_arraysize(_this->vulkan_config.loader_path));
++    _this->vulkan_config.loader_handle = (SDL_SharedObject *)(uintptr_t)1; // linked in: nothing to close
++    return true;
++}
++
++void Emscripten_Wink_Vulkan_UnloadLibrary(SDL_VideoDevice *_this)
++{
++    _this->vulkan_config.vkGetInstanceProcAddr = NULL;
++    _this->vulkan_config.vkEnumerateInstanceExtensionProperties = NULL;
++    _this->vulkan_config.loader_handle = NULL;
++}
++
++char const * const *Emscripten_Wink_Vulkan_GetInstanceExtensions(SDL_VideoDevice *_this, Uint32 *count)
++{
++    // A canvas surface is a VK_KHR_surface; wvk needs no platform extension for it.
++    static const char *const extensions[] = { VK_KHR_SURFACE_EXTENSION_NAME };
++    if (count) {
++        *count = SDL_arraysize(extensions);
++    }
++    return extensions;
++}
++
++bool Emscripten_Wink_Vulkan_CreateSurface(SDL_VideoDevice *_this, SDL_Window *window, VkInstance instance,
++                                          const struct VkAllocationCallbacks *allocator, VkSurfaceKHR *surface)
++{
++    SDL_WindowData *data = window->internal;
++    if (!Emscripten_Wink_Init()) {
++        return false;
++    }
++    uint64_t handle = 0;
++    const int result = wink_vk_create_surface((void *)instance, data->canvas_id, &handle);
++    if (result != VK_SUCCESS) {
++        return SDL_SetError("wink_vk_create_surface(%s): VkResult %d", data->canvas_id, result);
++    }
++    *surface = (VkSurfaceKHR)handle;
++    return true;
++}
++
++void Emscripten_Wink_Vulkan_DestroySurface(SDL_VideoDevice *_this, VkInstance instance, VkSurfaceKHR surface,
++                                           const struct VkAllocationCallbacks *allocator)
++{
++    PFN_vkDestroySurfaceKHR destroy = (PFN_vkDestroySurfaceKHR)vkGetInstanceProcAddr(instance, "vkDestroySurfaceKHR");
++    if (destroy) {
++        destroy(instance, surface, allocator);
++    }
++}
++
++#endif // SDL_VIDEO_DRIVER_EMSCRIPTEN && SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK
+diff --git a/src/video/emscripten/SDL_emscriptenwink.h b/src/video/emscripten/SDL_emscriptenwink.h
+new file mode 100644
+index 000000000..2dee45bcc
+--- /dev/null
++++ b/src/video/emscripten/SDL_emscriptenwink.h
+@@ -0,0 +1,57 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "SDL_internal.h"
++
++#ifndef SDL_emscriptenwink_h_
++#define SDL_emscriptenwink_h_
++
++#ifdef SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK
++
++#include "../SDL_sysvideo.h"
++
++/* ikvm-wasm: SDL's OpenGL and Vulkan on mesa-wink, Mesa on WebGPU linked into the module, instead of WebGL.
++ *
++ * In threaded builds a worker that calls GL or Vulkan gets wink's remote mode (WINK_INIT_GL_ON_MAIN_THREAD): the
++ * device, the canvas and the driver stay on the main browser thread, which must keep returning to its event loop,
++ * and the worker never yields to its own. Each window's canvas gets a wink surface; contexts are not tied to one. */
++
++extern bool Emscripten_Wink_GL_LoadLibrary(SDL_VideoDevice *_this, const char *path);
++extern SDL_FunctionPointer Emscripten_Wink_GL_GetProcAddress(SDL_VideoDevice *_this, const char *proc);
++extern void Emscripten_Wink_GL_UnloadLibrary(SDL_VideoDevice *_this);
++extern SDL_GLContext Emscripten_Wink_GL_CreateContext(SDL_VideoDevice *_this, SDL_Window *window);
++extern bool Emscripten_Wink_GL_MakeCurrent(SDL_VideoDevice *_this, SDL_Window *window, SDL_GLContext context);
++extern bool Emscripten_Wink_GL_SetSwapInterval(SDL_VideoDevice *_this, int interval);
++extern bool Emscripten_Wink_GL_GetSwapInterval(SDL_VideoDevice *_this, int *interval);
++extern bool Emscripten_Wink_GL_SwapWindow(SDL_VideoDevice *_this, SDL_Window *window);
++extern bool Emscripten_Wink_GL_DestroyContext(SDL_VideoDevice *_this, SDL_GLContext context);
++extern void Emscripten_Wink_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window);
++
++extern bool Emscripten_Wink_Vulkan_LoadLibrary(SDL_VideoDevice *_this, const char *path);
++extern void Emscripten_Wink_Vulkan_UnloadLibrary(SDL_VideoDevice *_this);
++extern char const * const *Emscripten_Wink_Vulkan_GetInstanceExtensions(SDL_VideoDevice *_this, Uint32 *count);
++extern bool Emscripten_Wink_Vulkan_CreateSurface(SDL_VideoDevice *_this, SDL_Window *window, VkInstance instance,
++                                                 const struct VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
++extern void Emscripten_Wink_Vulkan_DestroySurface(SDL_VideoDevice *_this, VkInstance instance, VkSurfaceKHR surface,
++                                                  const struct VkAllocationCallbacks *allocator);
++
++#endif // SDL_VIDEO_DRIVER_EMSCRIPTEN_WINK
++
++#endif // SDL_emscriptenwink_h_

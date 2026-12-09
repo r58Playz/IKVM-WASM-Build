@@ -45,12 +45,13 @@ if [ -z "$DEST" ]; then
     DEST="$SCRIPT_DIR/../../../ikvmcraft"
 fi
 
-SRC="$SCRIPT_DIR/out/$VARIANT"
+# The emscripten-glfw port the released ikvmcraft links (build-emscripten-glfw.sh); SDL3 artifacts are not staged yet.
+SRC="$SCRIPT_DIR/out/$VARIANT/legacy"
 STATICS="$DEST/statics"
 
 if [ ! -d "$SRC" ]; then
     echo "ERROR: source dir not found: $SRC" >&2
-    echo "       run 'build-glfw.sh --variant=$VARIANT' first." >&2
+    echo "       run 'build-emscripten-glfw.sh --variant=$VARIANT' first." >&2
     exit 1
 fi
 if [ ! -d "$STATICS" ]; then
@@ -70,7 +71,7 @@ FILES=(
 for f in "${FILES[@]}"; do
     if [ ! -f "$SRC/$f" ]; then
         echo "ERROR: expected artifact missing: $SRC/$f" >&2
-        echo "       re-run 'build-glfw.sh --variant=$VARIANT'." >&2
+        echo "       re-run 'build-emscripten-glfw.sh --variant=$VARIANT'." >&2
         exit 1
     fi
 done

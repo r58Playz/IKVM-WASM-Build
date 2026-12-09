@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WORKSPACE="$SCRIPT_DIR"
 
 LWJGL_REPO="https://github.com/LWJGL/lwjgl3.git"
-# 3.4.2 is the latest LWJGL release. A single 3.4.2 jar + natives is built to
+# 3.4.3 (Minecraft 26.3's; 26.2 ships 3.4.1). A single 3.4.3 jar + natives is built to
 # serve as a drop-in replacement under every Minecraft version that uses LWJGL3
 # (MC 1.13 through the 2026 line). See docs: the public binding surface is a
 # near-superset of the 3.1.6/3.2.x/3.3.x versions MC ships and the >=3.3.0 "cookie"
@@ -15,7 +15,7 @@ LWJGL_REPO="https://github.com/LWJGL/lwjgl3.git"
 # that older Minecraft links against, lwjgl3.patch re-adds it: struct *Stack helpers
 # (generator shim), STBImageResize.nstbir_resize_uint8 (stb_image_resize v1, dropped
 # for resize2) and the boolean TinyFileDialogs.tinyfd_messageBox overload.
-LWJGL_REF="${LWJGL_REF:-3.4.2}"
+LWJGL_REF="${LWJGL_REF:-3.4.3}"
 LWJGL_PATCH="${LWJGL_PATCH:-$SCRIPT_DIR/lwjgl3.patch}"
 EXPECTED_EMSDK_VERSION="${EXPECTED_EMSDK_VERSION:-6.0.3}"
 ANT_VERSION="${ANT_VERSION:-1.10.15}"
@@ -34,7 +34,7 @@ Usage: build-lwjgl3.sh [options]
 Options:
   --variant=<mt|st>            Build variant (default: mt).
   --output-dir=<path>          Output directory (default: tools/native-deps/out/<variant>).
-  --lwjgl-ref=<ref>            LWJGL git ref/tag (default: 3.4.2).
+  --lwjgl-ref=<ref>            LWJGL git ref/tag (default: 3.4.3).
   --lwjgl-patch=<path>         Optional patch to apply to lwjgl clone.
   --ant-cache-root=<path>      Persistent Apache Ant cache root.
   --tmp-dir=<path>             Temporary build directory (default: mktemp).
@@ -140,7 +140,7 @@ build_binding_args() {
     local -n out_args="$2"
     local binding
 
-    # 3.4.2 binding module set. Unlisted modules default to enabled in
+    # 3.4.3 binding module set. Unlisted modules default to enabled in
     # config/build-bindings.xml, so every module must appear here to be
     # explicitly toggled. (core11/core25/core27 are multi-release overlays,
     # not bindings, and are intentionally absent.) Every entry must be a real
@@ -398,7 +398,7 @@ rm -rf "$LWJGL_SRC_DIR/bin/classes/templates"
 
 ANT_CMD="$(setup_ant)"
 
-# Enable every LWJGL 3.4.2 binding on the Java side. The native archives built
+# Enable every LWJGL 3.4.3 binding on the Java side. The native archives built
 # further down only cover the handful of modules we ship native code for
 # (core/opengl/stb/tinyfd + friends), but the jar carries the *full* Java binding
 # surface so IKVM/Minecraft never fails to load a class just because a native
@@ -497,6 +497,10 @@ COMMON_NATIVE_FLAGS=(
     -O2
     -fPIC
     -Wno-error
+    # LWJGL's own natives build with -DNDEBUG (config/linux/build.xml). VMA's asserts in particular must be off: LWJGL
+    # 3.4.3's VmaVulkanFunctions.set() leaves vkGetPhysicalDeviceProperties2KHR NULL, which VMA's validation asserts on
+    # (vk_mem_alloc.h ValidateVulkanFunctions) but its one use tests for (Minecraft 26.2's Vulkan backend, 2026-12-08).
+    -DNDEBUG
     "$PTHREAD_DEFINE"
     -DLWJGL_LINUX
     -DLWJGL_x64
@@ -538,9 +542,29 @@ for rel in "${STB_NATIVE_SOURCES[@]}"; do
     STB_NATIVE_OBJECTS+=("$obj")
 done
 
-rm -f "$OUTPUT_DIR/liblwjgl3.a" "$OUTPUT_DIR/liblwjgl_stb.a"
+# Vulkan Memory Allocator: LWJGL's JNI with VMA compiled in (liblwjgl_vma), for Minecraft's Vulkan backend (26.2 loads it
+# once a Vulkan loader is there, 26.3's renderpearl Vulkan backend allocates through it). VMA takes every Vulkan function
+# from the VmaVulkanFunctions LWJGL fills in, so it links against no loader.
+# Each LWJGL module with a Lib<Module> file defines its own allocator hooks (lwjgl_malloc.h's org_lwjgl_malloc and
+# friends, set by its setupMalloc), which separate shared libraries keep apart; linked statically, VMA's collide with
+# stb's ("duplicate symbol: org_lwjgl_realloc"), so VMA's get names of their own.
+VMA_MALLOC_RENAMES=()
+for f in malloc calloc realloc free aligned_alloc aligned_free; do
+    VMA_MALLOC_RENAMES+=("-Dorg_lwjgl_${f}=org_lwjgl_vma_${f}")
+done
+VMA_NATIVE_OBJECTS=()
+for src in "$LWJGL_SRC_DIR"/modules/lwjgl/vma/src/generated/c/*.cpp; do
+    obj="$NATIVE_BUILD_DIR/obj/vma_$(basename "${src%.cpp}").o"
+    em++ -c "$src" -o "$obj" -std=c++17 "${COMMON_NATIVE_FLAGS[@]}" "${PTHREAD_FLAGS[@]}" "${VMA_MALLOC_RENAMES[@]}" \
+        -I"$LWJGL_SRC_DIR/modules/lwjgl/vma/src/main/c" -I"$LWJGL_SRC_DIR/modules/lwjgl/vulkan/src/main/c"
+    VMA_NATIVE_OBJECTS+=("$obj")
+done
+[ "${#VMA_NATIVE_OBJECTS[@]}" -gt 0 ] || { echo "ERROR: no VMA sources under modules/lwjgl/vma/src/generated/c" >&2; exit 1; }
+
+rm -f "$OUTPUT_DIR/liblwjgl3.a" "$OUTPUT_DIR/liblwjgl_stb.a" "$OUTPUT_DIR/liblwjgl_vma.a"
 emar rcs "$OUTPUT_DIR/liblwjgl3.a" "${NATIVE_OBJECTS[@]}"
 emar rcs "$OUTPUT_DIR/liblwjgl_stb.a" "${STB_NATIVE_OBJECTS[@]}"
+emar rcs "$OUTPUT_DIR/liblwjgl_vma.a" "${VMA_NATIVE_OBJECTS[@]}"
 
 log "Artifacts written to: $OUTPUT_DIR"
 ls -lh "$OUTPUT_DIR"

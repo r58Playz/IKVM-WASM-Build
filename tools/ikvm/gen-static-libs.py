@@ -773,6 +773,18 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--symbol-filter",
+        action="append",
+        dest="symbol_filters",
+        metavar="FAKE_PATH:REGEX",
+        default=[],
+        help=(
+            "Keep only the scanned symbols of FAKE_PATH whose names match REGEX (re.fullmatch); manual symbols are "
+            "kept regardless. For a library reached only through its C API (shaderc, SPIRV-Cross): every table entry "
+            "keeps its function alive in the link, so listing a C++ library's internals keeps all of them."
+        ),
+    )
+    parser.add_argument(
         "--rename-symbol",
         action="append",
         dest="rename_symbols",
@@ -936,6 +948,15 @@ def main() -> int:
             return 1
         rename_symbols.setdefault(fake_path, {})[old_symbol] = new_symbol
 
+    # Parse symbol filters (FAKE_PATH:REGEX)
+    symbol_filters: dict[str, re.Pattern] = {}
+    for spec in args.symbol_filters:
+        fake_path, sep, pattern = spec.partition(":")
+        if not sep or not fake_path or not pattern:
+            print(f"error: --symbol-filter expects FAKE_PATH:REGEX, got {spec!r}", file=sys.stderr)
+            return 1
+        symbol_filters[fake_path] = re.compile(pattern)
+
     # Parse prefer-prefix mappings (FAKE_PATH:PREFIX)
     prefer_prefixes: dict[str, list[str]] = {}
     for spec in args.prefer_prefixes:
@@ -1022,6 +1043,10 @@ def main() -> int:
         # Deduplicate symbols within a single library (should be rare)
         seen: set[str] = set()
         unique_syms = [s for s in syms if not (s[0] in seen or seen.add(s[0]))]  # type: ignore[func-returns-value]
+        if fake_path in symbol_filters:
+            keep = symbol_filters[fake_path]
+            unique_syms = [s for s in unique_syms if keep.fullmatch(s[0])]
+            seen = {s[0] for s in unique_syms}
 
         # Merge manually added symbols for this library
         if fake_path in manual_symbols:
@@ -1067,6 +1092,7 @@ def main() -> int:
     repr_parts.extend(f"--add-symbol {spec}" for spec in args.add_symbols)
     repr_parts.extend(f"--symbol-list {spec}" for spec in args.symbol_lists)
     repr_parts.extend(f"--add-alias {spec}" for spec in args.library_aliases)
+    repr_parts.extend(f"--symbol-filter '{spec}'" for spec in args.symbol_filters)
     repr_parts.extend(f"--rename-symbol {spec}" for spec in args.rename_symbols)
     repr_parts.extend(f"--prefer-prefix {spec}" for spec in args.prefer_prefixes)
     repr_parts.extend(args.pairs)

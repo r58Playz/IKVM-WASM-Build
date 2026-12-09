@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>mcsim</title>
+<style>
+  body { margin: 0; background: #16181d; color: #d8dce4; font: 13px/1.4 monospace; }
+  #bar { padding: 6px 8px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #bar a { color: #8ab4f8; }
+  /* like ikvmcraft: the canvas fills a container the page sizes, so its CSS size is external to SDL */
+  .canvas { width: 854px; height: 480px; resize: both; overflow: hidden; border: 1px solid #3a3f4b; margin: 0 8px; }
+  #canvas { width: 100%; height: 100%; display: block; outline: none; }
+  #status, #text { white-space: pre-wrap; padding: 6px 8px; }
+  input { width: 18em; }
+</style>
+<div id="bar">
+  <b>mcsim</b>
+  <a href="?sdl">sdl</a> <a href="?glfw">glfw</a> <a href="?vulkan">vulkan</a> |
+  <button id="small">640x360</button><button id="big">1280x720</button><button id="fs">fullscreen (page)</button> |
+  <span>keys: click = grab, Esc = release, F11 = fullscreen, F7 = message box, F8 = probe, Ctrl+C/V = clipboard</span>
+  <input id="input" placeholder="a page input (keys here still reach the game)">
+</div>
+<div class="canvas" id="container"><canvas id="canvas"></canvas></div>
+<div id="status">loading...</div>
+<div id="text"></div>
+<script>
+  var query = location.search.slice(1).split('&');
+  var mode = query[0] || 'sdl';
+  var cmds = (query.find(function(q) { return q.indexOf('cmds=') === 0; }) || 'cmds=0').slice(5);
+  var work = (query.find(function(q) { return q.indexOf('work=') === 0; }) || 'work=0').slice(5);
+  var canvas = document.getElementById('canvas');
+  canvas.addEventListener('contextmenu', function(e) { e.preventDefault(); });
+  window.mcsim = { windowCreated: null, frames: 0, fps: 0 };
+  var Module = {
+    arguments: [mode, cmds, work],
+    // ?...&env.NAME=VALUE sets a C environment variable (WINK_VK_CENSUS=1, SDL_WINK_CONTEXT=requested, ...)
+    preRun: [function() {
+      query.forEach(function(q) {
+        if (q.indexOf('env.') === 0 && q.indexOf('=') > 0) {
+          var kv = q.slice(4).split('=');
+          (Module['ENV'] || ENV)[kv[0]] = decodeURIComponent(kv[1]);
+        }
+      });
+    }],
+    canvas: canvas,
+    print: function(s) { console.log(s); },
+    printErr: function(s) { console.warn(s); },
+    sdlOnWindowCreated: function(id, c) { window.mcsim.windowCreated = { id: id, canvas: !!c }; console.log('[page] SDL window ' + id + ' created'); },
+  };
+  var container = document.getElementById('container');
+  document.getElementById('small').onclick = function() { container.style.width = '640px'; container.style.height = '360px'; };
+  document.getElementById('big').onclick = function() { container.style.width = '1280px'; container.style.height = '720px'; };
+  document.getElementById('fs').onclick = function() { if (Module.requestFullscreen) Module.requestFullscreen(false, true); };
+  setInterval(function() {
+    if (!Module._mcsim_status) return;
+    try {
+      var s = JSON.parse(UTF8ToString(Module._mcsim_status()));
+      s.presented = Module._SDL_Emscripten_GetFrameCount();
+      window.mcsim.status = s;
+      window.mcsim.text = UTF8ToString(Module._mcsim_text());
+      window.mcsim.clipboard = UTF8ToString(Module._mcsim_clipboard());
+      document.getElementById('status').textContent = JSON.stringify(s, null, 1);
+      document.getElementById('text').textContent = 'typed: ' + window.mcsim.text + '\nclipboard: ' + window.mcsim.clipboard;
+    } catch (e) {
+      document.getElementById('status').textContent = String(e);
+    }
+  }, 250);
+</script>
+<script src="harness.js"></script>
+<script src="mcsim.js"></script>

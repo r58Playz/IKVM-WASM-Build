@@ -11,3 +11,10 @@
 /tools/native-deps/mesa-wink
 /tools/native-deps/out
 /tools/native-deps/.cache
+/tools/native-deps/sdl
+/tools/native-deps/glfw
+/tools/native-deps/lwjgl
+/tools/native-deps/test/mcsim/out
+/tools/native-deps/shaderc
+/tools/native-deps/spirv-cross
+/tools/native-deps/lwjgl3-*

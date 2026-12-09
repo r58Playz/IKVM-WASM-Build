@@ -99,10 +99,10 @@ index a2e7074..2057ab5 100644
          }
  
 diff --git a/modules/lwjgl/core/src/main/c/common_tools.c b/modules/lwjgl/core/src/main/c/common_tools.c
-index 2b613b6..47e0b83 100644
+index 6955b15..edd3869 100644
 --- a/modules/lwjgl/core/src/main/c/common_tools.c
 +++ b/modules/lwjgl/core/src/main/c/common_tools.c
-@@ -198,7 +198,7 @@ JNIEnv* getEnv(jboolean *async) {
+@@ -203,7 +203,7 @@ JNIEnv* getEnv(jboolean *async) {
  
  EXTERN_C_ENTER
  
@@ -111,7 +111,7 @@ index 2b613b6..47e0b83 100644
      UNUSED_PARAM(reserved)
  
      jvm = vm;
-@@ -208,7 +208,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+@@ -213,7 +213,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
      return JNI_VERSION_1_6;
  }
  
@@ -188,7 +188,7 @@ index 9a86c66..c8a53ae 100644
          long   length = apiGetBytes(chars.length, 1);
          UNSAFE.copyMemory(chars, BASE_OFFSET_CHAR, null, target, length);
 diff --git a/modules/lwjgl/core/src/main/java/org/lwjgl/system/Upcalls.java b/modules/lwjgl/core/src/main/java/org/lwjgl/system/Upcalls.java
-index aaab4de..146944d 100644
+index 1ba41d3..dbbd1d5 100644
 --- a/modules/lwjgl/core/src/main/java/org/lwjgl/system/Upcalls.java
 +++ b/modules/lwjgl/core/src/main/java/org/lwjgl/system/Upcalls.java
 @@ -37,56 +37,28 @@ final class Upcalls {
@@ -268,9 +268,9 @@ index aaab4de..146944d 100644
      }
  
      /** Address of the native upcall handler that will call the Java method when the native callback function is invoked. */
-@@ -108,6 +80,13 @@ final class Upcalls {
+@@ -112,6 +84,13 @@ final class Upcalls {
  
-     private static native long getCallbackHandler(Method callback);
+     private static native void shutdown();
  
 +    /**
 +     * WebAssembly combined allocate + prepare for a libffi closure. Returns the {@code ffi_closure*}
@@ -282,7 +282,7 @@ index aaab4de..146944d 100644
      /**
       * Creates a native function that delegates to the specified instance when called.
       *
-@@ -119,14 +98,19 @@ final class Upcalls {
+@@ -123,14 +102,19 @@ final class Upcalls {
       * @return the dynamically generated native function
       */
      static long upcallCreate(Callback.Descriptor descriptor, Object instance) {
@@ -305,7 +305,7 @@ index aaab4de..146944d 100644
                  throw new OutOfMemoryError();
              }
              executableAddress = code.get(0);
-@@ -135,16 +119,7 @@ final class Upcalls {
+@@ -139,16 +123,7 @@ final class Upcalls {
              }
          }
  

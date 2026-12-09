@@ -15,10 +15,10 @@ index dcfc7b2..5ed7079 100644
      AC_DEFINE(SYMBOL_UNDERSCORE, 1, [Define if symbols are underscored.])
  fi
 diff --git a/include/ffi.h.in b/include/ffi.h.in
-index 6ce7ac5..846eba5 100644
+index 6ce7ac5..409639c 100644
 --- a/include/ffi.h.in
 +++ b/include/ffi.h.in
-@@ -370,6 +370,28 @@ typedef struct {
+@@ -370,6 +370,29 @@ typedef struct {
  FFI_API void *ffi_closure_alloc (size_t size, void **code);
  FFI_API void ffi_closure_free (void *);
  
@@ -43,25 +43,27 @@ index 6ce7ac5..846eba5 100644
 +                                   void *rvalue,
 +                                   void **avalue);
 +FFI_API void ffi_call_plan_free (ffi_call_plan *plan);
++FFI_API size_t ffi_call_plan_size (ffi_call_plan *plan);
 +
  FFI_API ffi_status
  ffi_prep_closure (ffi_closure*,
  		  ffi_cif *,
 diff --git a/libffi.map.in b/libffi.map.in
-index cc135ba..e366515 100644
+index cc135ba..a97e562 100644
 --- a/libffi.map.in
 +++ b/libffi.map.in
-@@ -56,6 +56,9 @@ LIBFFI_BASE_8.1 {
+@@ -56,6 +56,10 @@ LIBFFI_BASE_8.1 {
      ffi_get_version_number;
      ffi_get_default_abi;
      ffi_get_closure_size;
 +    ffi_call_plan_alloc;
 +    ffi_call_plan_invoke;
 +    ffi_call_plan_free;
++    ffi_call_plan_size;
  } LIBFFI_BASE_8.0;
  
  #ifdef FFI_TARGET_HAS_COMPLEX_TYPE
-@@ -73,6 +76,7 @@ LIBFFI_CLOSURE_8.0 {
+@@ -73,6 +77,7 @@ LIBFFI_CLOSURE_8.0 {
    global:
  	ffi_closure_alloc;
  	ffi_closure_free;
@@ -70,7 +72,7 @@ index cc135ba..e366515 100644
  	ffi_prep_closure_loc;
  	ffi_prep_raw_closure;
 diff --git a/src/wasm/ffi.c b/src/wasm/ffi.c
-index 486ffa7..e534ace 100644
+index 486ffa7..ffa7317 100644
 --- a/src/wasm/ffi.c
 +++ b/src/wasm/ffi.c
 @@ -41,7 +41,7 @@
@@ -38982,11 +38984,18 @@ index 486ffa7..e534ace 100644
 +  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8};
 +  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
 +}
- 
--#elif __SIZEOF_POINTER__ == 8
++
 +static void ffi_wasm_wrapper_V_PPPFFFFFFP_0(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
 +{
 +  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[0];
++  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
++  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
++}
+ 
+-#elif __SIZEOF_POINTER__ == 8
++static void ffi_wasm_wrapper_V_PPPFFFFFFP_1(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
++{
++  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[1];
 +  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
 +  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
 +}
@@ -38995,9 +39004,9 @@ index 486ffa7..e534ace 100644
 -CHECK_FIELD_OFFSET(ffi_closure, cif, 8);
 -CHECK_FIELD_OFFSET(ffi_closure, fun, 16);
 -CHECK_FIELD_OFFSET(ffi_closure, user_data, 24);
-+static void ffi_wasm_wrapper_V_PPPFFFFFFP_1(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
++static void ffi_wasm_wrapper_V_PPPFFFFFFP_2(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
 +{
-+  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[1];
++  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[2];
 +  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
 +  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
 +}
@@ -39006,9 +39015,9 @@ index 486ffa7..e534ace 100644
 -#define CLOSURE__cif(addr) DEREF_U64(addr, 1)
 -#define CLOSURE__fun(addr) DEREF_U64(addr, 2)
 -#define CLOSURE__user_data(addr) DEREF_U64(addr, 3)
-+static void ffi_wasm_wrapper_V_PPPFFFFFFP_2(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
++static void ffi_wasm_wrapper_V_PPPFFFFFFP_3(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
 +{
-+  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[2];
++  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[3];
 +  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
 +  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
 +}
@@ -39016,9 +39025,9 @@ index 486ffa7..e534ace 100644
 -#else
 -#error "Unknown pointer size"
 -#endif
-+static void ffi_wasm_wrapper_V_PPPFFFFFFP_3(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
++static void ffi_wasm_wrapper_V_PPPFFFFFFP_4(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
 +{
-+  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[3];
++  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[4];
 +  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
 +  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
 +}
@@ -39032,9 +39041,9 @@ index 486ffa7..e534ace 100644
 -  CLOSURE__wrapper(closure) = ENC_PTR(index);
 -  return ENC_PTR(closure);
 -})
-+static void ffi_wasm_wrapper_V_PPPFFFFFFP_4(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
++static void ffi_wasm_wrapper_V_PPPFFFFFFP_5(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
 +{
-+  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[4];
++  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[5];
 +  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
 +  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
 +}
@@ -39042,9 +39051,9 @@ index 486ffa7..e534ace 100644
 -void * __attribute__ ((visibility ("default")))
 -ffi_closure_alloc(size_t size, void **code) {
 -  return ffi_closure_alloc_js(size, code);
-+static void ffi_wasm_wrapper_V_PPPFFFFFFP_5(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
++static void ffi_wasm_wrapper_V_PPPFFFFFFP_6(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
 +{
-+  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[5];
++  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[6];
 +  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
 +  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
  }
@@ -39055,9 +39064,9 @@ index 486ffa7..e534ace 100644
 -  freeTableIndexes.push(index);
 -  _free(closure);
 -})
-+static void ffi_wasm_wrapper_V_PPPFFFFFFP_6(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
++static void ffi_wasm_wrapper_V_PPPFFFFFFP_7(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
 +{
-+  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[6];
++  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[7];
 +  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
 +  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
 +}
@@ -39065,9 +39074,9 @@ index 486ffa7..e534ace 100644
 -void __attribute__ ((visibility ("default")))
 -ffi_closure_free(void *closure) {
 -  return ffi_closure_free_js(closure);
-+static void ffi_wasm_wrapper_V_PPPFFFFFFP_7(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
++static void ffi_wasm_wrapper_V_PPPFFFFFFP_8(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
 +{
-+  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[7];
++  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[8];
 +  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
 +  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
  }
@@ -39076,7 +39085,7 @@ index 486ffa7..e534ace 100644
 -ffi_status,
 -ffi_prep_closure_loc_js,
 -(ffi_closure *closure, ffi_cif *cif, void *fun, void *user_data, void *codeloc),
-+static void ffi_wasm_wrapper_V_PPPFFFFFFP_8(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
++static void ffi_wasm_wrapper_V_PPPFFFFFFP_9(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
  {
 -  closure = DEC_PTR(closure);
 -  cif = DEC_PTR(cif);
@@ -39090,7 +39099,7 @@ index 486ffa7..e534ace 100644
 -  var rtype_unboxed = unbox_small_structs(CIF__RTYPE(cif));
 -  var rtype_ptr = rtype_unboxed[0];
 -  var rtype_id = rtype_unboxed[1];
-+  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[8];
++  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[9];
 +  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
 +  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
 +}
@@ -39100,13 +39109,6 @@ index 486ffa7..e534ace 100644
 -  var sig;
 -  var ret_by_arg = false;
 -  switch (rtype_id) {
-+static void ffi_wasm_wrapper_V_PPPFFFFFFP_9(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
-+{
-+  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[9];
-+  void *args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9};
-+  slot->closure.fun(slot->closure.cif, NULL, args, slot->closure.user_data);
-+}
-+
 +static void ffi_wasm_wrapper_V_PPPFFFFFFP_10(void * a0, void * a1, void * a2, float a3, float a4, float a5, float a6, float a7, float a8, void * a9)
 +{
 +  ffi_wasm_closure_slot *slot = &ffi_wasm_slots_V_PPPFFFFFFP[10];
@@ -40476,7 +40478,7 @@ index 486ffa7..e534ace 100644
    case FFI_TYPE_INT:
    case FFI_TYPE_UINT8:
    case FFI_TYPE_SINT8:
-@@ -566,233 +40796,182 @@ ffi_prep_closure_loc_js,
+@@ -566,233 +40796,190 @@ ffi_prep_closure_loc_js,
    case FFI_TYPE_SINT16:
    case FFI_TYPE_UINT32:
    case FFI_TYPE_SINT32:
@@ -40837,6 +40839,14 @@ index 486ffa7..e534ace 100644
 +ffi_call_plan_free(ffi_call_plan *plan)
 +{
 +  free(plan);
++}
++
++/* LWJGL 3.4.3 binds this one too: the bytes a plan holds, which here is the cif pointer. */
++size_t __attribute__ ((visibility ("default")))
++ffi_call_plan_size(ffi_call_plan *plan)
++{
++  (void)plan;
++  return sizeof(ffi_call_plan);
 +}
 +
 +void * __attribute__ ((visibility ("default")))

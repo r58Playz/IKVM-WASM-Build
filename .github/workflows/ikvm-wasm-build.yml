@@ -100,28 +100,46 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential git curl python3 python3-venv cmake ninja-build bison flex pkg-config
 
-      # build-glfw.sh pins and builds MercuryWorkshop/mesa-wink. Cache its expensive dependencies per variant.
+      # build-wink.sh pins and builds MercuryWorkshop/mesa-wink. Cache its expensive dependencies per variant.
       - name: Cache mesa-wink build deps
         uses: actions/cache@v4
         with:
           path: ~/.cache/mesa-wink
-          key: mesa-wink-${{ matrix.variant }}-emsdk${{ env.EMSDK_VERSION }}-${{ hashFiles('tools/native-deps/build-glfw.sh') }}
+          key: mesa-wink-${{ matrix.variant }}-emsdk${{ env.EMSDK_VERSION }}-${{ hashFiles('tools/native-deps/build-wink.sh') }}
 
-      - name: build glfw
+      # mesa-wink, then SDL3 with ikvm-wasm's patch (GL and Vulkan on wink, no JS event loop needed), then GLFW on SDL3
+      - name: build wink
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-wink.sh" --variant="${{ matrix.variant }}"
+
+      - name: build SDL3
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-sdl.sh" --variant="${{ matrix.variant }}" --skip-wink-build
+
+      - name: build GLFW on SDL3
         shell: bash
         run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-glfw.sh" --variant="${{ matrix.variant }}"
 
-      - name: Upload GLFW artifacts
+      # The emscripten-glfw port the released ikvmcraft still links, until it moves to SDL3
+      - name: build emscripten-glfw (legacy)
+        shell: bash
+        run: |
+          bash "$GITHUB_WORKSPACE/tools/native-deps/build-emscripten-glfw.sh" --variant="${{ matrix.variant }}" \
+            --output-dir="$GITHUB_WORKSPACE/tools/native-deps/out/${{ matrix.variant }}/legacy"
+
+      - name: Upload graphics artifacts
         uses: actions/upload-artifact@v4
         with:
           name: glfw-${{ matrix.variant }}
-          # GLFW (built against wink's headers), mesa-wink's three archives, and wink's JS libraries
-          # (numbered: the app link passes them in that order).
+          # SDL3 and GLFW on SDL3, mesa-wink's three archives and wink's JS libraries (numbered: the app link passes them
+          # in that order), and the legacy emscripten-glfw archive and JS library.
           path: |
+            tools/native-deps/out/${{ matrix.variant }}/libSDL3.a
             tools/native-deps/out/${{ matrix.variant }}/libglfw3.a
             tools/native-deps/out/${{ matrix.variant }}/libwink*.a
-            tools/native-deps/out/${{ matrix.variant }}/lib_emscripten_glfw3.js
             tools/native-deps/out/${{ matrix.variant }}/wink-js/*.js
+            tools/native-deps/out/${{ matrix.variant }}/legacy/libglfw3.a
+            tools/native-deps/out/${{ matrix.variant }}/legacy/lib_emscripten_glfw3.js
           if-no-files-found: error
 
   build-java-native-deps:
@@ -152,6 +170,16 @@ jobs:
       - name: build lwjgl3
         shell: bash
         run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-lwjgl3.sh" --variant="${{ matrix.variant }}"
+
+      # The libraries LWJGL binds through function pointers for Minecraft's Vulkan path (26.2 once a Vulkan loader is
+      # there) and for every 26.3 shader: shaderc (GLSL -> SPIR-V) and SPIRV-Cross (reflection, SPIR-V -> GLSL)
+      - name: build shaderc
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-shaderc.sh" --variant="${{ matrix.variant }}"
+
+      - name: build SPIRV-Cross
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-spirv-cross.sh" --variant="${{ matrix.variant }}"
 
       - name: Upload Java/native dependency artifacts
         uses: actions/upload-artifact@v4
@@ -201,14 +229,17 @@ jobs:
 
           mkdir -p release
 
-           # GLFW + mesa-wink per variant: libglfw3.a, the three wink archives, GLFW's JS library, and
-           # wink's ordered JS libraries as one zip the client unpacks into statics/wink-js/.
+           # Per variant: SDL3 (libSDL3-*.a) and GLFW on SDL3 (libglfw3-sdl3-*.a), the three wink archives, and
+           # wink's ordered JS libraries as one zip the client unpacks into statics/wink-js/; and, under the names
+           # the released ikvmcraft downloads, the legacy emscripten-glfw archive and JS library.
            for variant in mt st; do
-             cp "glfw/glfw-${variant}/libglfw3.a" "release/libglfw3-${variant}.a"
+             cp "glfw/glfw-${variant}/libSDL3.a" "release/libSDL3-${variant}.a"
+             cp "glfw/glfw-${variant}/libglfw3.a" "release/libglfw3-sdl3-${variant}.a"
+             cp "glfw/glfw-${variant}/legacy/libglfw3.a" "release/libglfw3-${variant}.a"
              for a in libwink libwink_webgpu libwink_tint; do
                cp "glfw/glfw-${variant}/${a}.a" "release/${a}-${variant}.a"
              done
-             cp "glfw/glfw-${variant}/lib_emscripten_glfw3.js" \
+             cp "glfw/glfw-${variant}/legacy/lib_emscripten_glfw3.js" \
                "release/lib_emscripten_glfw3-${variant}.js"
              zip -q -j "release/wink-js-${variant}.zip" glfw/glfw-${variant}/wink-js/*.js
            done
@@ -216,9 +247,15 @@ jobs:
           cp java-native-deps/mt/lwjgl3.jar release/lwjgl3-mt.jar
           cp java-native-deps/mt/liblwjgl3.a release/liblwjgl3-mt.a
           cp java-native-deps/mt/liblwjgl_stb.a release/liblwjgl_stb-mt.a
+          cp java-native-deps/mt/liblwjgl_vma.a release/liblwjgl_vma-mt.a
+          cp java-native-deps/mt/libshaderc.a release/libshaderc-mt.a
+          cp java-native-deps/mt/libspirv-cross.a release/libspirv-cross-mt.a
           cp java-native-deps/st/lwjgl3.jar release/lwjgl3-st.jar
           cp java-native-deps/st/liblwjgl3.a release/liblwjgl3-st.a
           cp java-native-deps/st/liblwjgl_stb.a release/liblwjgl_stb-st.a
+          cp java-native-deps/st/liblwjgl_vma.a release/liblwjgl_vma-st.a
+          cp java-native-deps/st/libshaderc.a release/libshaderc-st.a
+          cp java-native-deps/st/libspirv-cross.a release/libspirv-cross-st.a
 
           cp java-native-deps/mt/libffi.a release/libffi-mt.a
           cp java-native-deps/st/libffi.a release/libffi-st.a

@@ -1,0 +1,2384 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8b6cb3b7..695b8546 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -28,6 +28,9 @@ cmake_dependent_option(GLFW_BUILD_WIN32 "Build support for Win32" ON "WIN32" OFF
+ cmake_dependent_option(GLFW_BUILD_COCOA "Build support for Cocoa" ON "APPLE" OFF)
+ cmake_dependent_option(GLFW_BUILD_X11 "Build support for X11" ON "UNIX;NOT APPLE" OFF)
+ cmake_dependent_option(GLFW_BUILD_WAYLAND "Build support for Wayland" ON "UNIX;NOT APPLE" OFF)
++# ikvm-wasm: windows, input, contexts and Vulkan surfaces through SDL3 (its emscripten driver in a browser)
++option(GLFW_BUILD_SDL3 "Build support for SDL3" OFF)
++set(GLFW_SDL3_INCLUDE_DIR "" CACHE PATH "Directory holding SDL3/SDL.h, for the SDL3 platform")
+ 
+ cmake_dependent_option(GLFW_USE_HYBRID_HPG "Force use of high-performance GPU on hybrid systems" OFF
+                        "WIN32" OFF)
+@@ -62,6 +65,9 @@ endif()
+ if (GLFW_BUILD_X11)
+     message(STATUS "Including X11 support")
+ endif()
++if (GLFW_BUILD_SDL3)
++    message(STATUS "Including SDL3 support")
++endif()
+ 
+ #--------------------------------------------------------------------
+ # Apply Microsoft C runtime library option
+diff --git a/include/GLFW/glfw3.h b/include/GLFW/glfw3.h
+index de2798fc..708067b9 100644
+--- a/include/GLFW/glfw3.h
++++ b/include/GLFW/glfw3.h
+@@ -1155,6 +1155,8 @@ extern "C" {
+ #define GLFW_LOCK_KEY_MODS           0x00033004
+ #define GLFW_RAW_MOUSE_MOTION        0x00033005
+ #define GLFW_UNLIMITED_MOUSE_BUTTONS 0x00033006
++/*! @brief LWJGL's GLFW fork: whether the input method is on (an input mode). */
++#define GLFW_IME                     0x00033007
+ 
+ #define GLFW_CURSOR_NORMAL          0x00034001
+ #define GLFW_CURSOR_HIDDEN          0x00034002
+@@ -1323,6 +1325,12 @@ extern "C" {
+  *  X11 specific [init hint](@ref GLFW_X11_XCB_VULKAN_SURFACE_hint).
+  */
+ #define GLFW_X11_XCB_VULKAN_SURFACE 0x00052001
++/*! @brief LWJGL's GLFW fork: X11 on-the-spot input method style (an init hint; accepted and ignored). */
++#define GLFW_X11_ONTHESPOT          0x00052002
++/*! @brief LWJGL's GLFW fork: let the application draw input method candidates (an init hint; accepted and ignored). */
++#define GLFW_MANAGE_PREEDIT_CANDIDATE 0x00050004
++/*! @brief LWJGL's GLFW fork: fullscreen without changing the video mode (a window hint; a browser has no other kind). */
++#define GLFW_SOFT_FULLSCREEN        0x00020010
+ /*! @brief Wayland specific init hint.
+  *
+  *  Wayland specific [init hint](@ref GLFW_WAYLAND_LIBDECOR_hint).
+@@ -1342,6 +1350,12 @@ extern "C" {
+ #define GLFW_PLATFORM_WAYLAND       0x00060003
+ #define GLFW_PLATFORM_X11           0x00060004
+ #define GLFW_PLATFORM_NULL          0x00060005
++/*! @brief SDL3 (ikvm-wasm: SDL's emscripten driver; the value the emscripten GLFW port reported).
++ *
++ *  The window system is SDL3. Windows are SDL windows (browser canvases under emscripten), contexts SDL's
++ *  OpenGL contexts, and Vulkan surfaces SDL's.
++ */
++#define GLFW_PLATFORM_SDL3          0x00060006
+ /*! @} */
+ 
+ /* Reserved platform define for external Emscripten ports: 0x00060006
+@@ -1973,6 +1987,15 @@ typedef void (* GLFWcharmodsfun)(GLFWwindow* window, unsigned int codepoint, int
+  */
+ typedef void (* GLFWdropfun)(GLFWwindow* window, int path_count, const char* paths[]);
+ 
++/*! @brief LWJGL's GLFW fork: the input method's preedit (composition) text changed. */
++typedef void (* GLFWpreeditfun)(GLFWwindow* window, int preedit_count, unsigned int* preedit_string,
++                                int block_count, int* block_sizes, int focused_block, int caret);
++/*! @brief LWJGL's GLFW fork: the input method was turned on or off. */
++typedef void (* GLFWimestatusfun)(GLFWwindow* window);
++/*! @brief LWJGL's GLFW fork: the input method's candidate list changed. */
++typedef void (* GLFWpreeditcandidatefun)(GLFWwindow* window, int candidates_count, int selected_index,
++                                         int page_start, int page_size);
++
+ /*! @brief The function pointer type for monitor configuration callbacks.
+  *
+  *  This is the function pointer type for monitor configuration callbacks.
+@@ -5477,6 +5500,16 @@ GLFWAPI GLFWscrollfun glfwSetScrollCallback(GLFWwindow* window, GLFWscrollfun ca
+  */
+ GLFWAPI GLFWdropfun glfwSetDropCallback(GLFWwindow* window, GLFWdropfun callback);
+ 
++/* LWJGL's GLFW fork's input method API (https://github.com/glfw/glfw/pull/2130), which LWJGL 3.4 binds and
++ * Minecraft 26.2 calls. Only the SDL3 platform implements it, and no browser input method reports preedit text. */
++GLFWAPI void glfwGetPreeditCursorRectangle(GLFWwindow* window, int* x, int* y, int* w, int* h);
++GLFWAPI void glfwSetPreeditCursorRectangle(GLFWwindow* window, int x, int y, int w, int h);
++GLFWAPI void glfwResetPreeditText(GLFWwindow* window);
++GLFWAPI unsigned int* glfwGetPreeditCandidate(GLFWwindow* window, int index, int* textCount);
++GLFWAPI GLFWpreeditfun glfwSetPreeditCallback(GLFWwindow* window, GLFWpreeditfun cbfun);
++GLFWAPI GLFWimestatusfun glfwSetIMEStatusCallback(GLFWwindow* window, GLFWimestatusfun cbfun);
++GLFWAPI GLFWpreeditcandidatefun glfwSetPreeditCandidateCallback(GLFWwindow* window, GLFWpreeditcandidatefun cbfun);
++
+ /*! @brief Returns whether the specified joystick is present.
+  *
+  *  This function returns whether the specified joystick is present.
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 24f099fe..bf70105c 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -57,6 +57,15 @@ if (GLFW_BUILD_WAYLAND)
+                                 wl_monitor.c wl_window.c)
+ endif()
+ 
++if (GLFW_BUILD_SDL3)
++    target_compile_definitions(glfw PRIVATE _GLFW_SDL3)
++    target_sources(glfw PRIVATE sdl3_platform.h sdl3_init.c sdl3_monitor.c
++                                sdl3_window.c sdl3_context.c sdl3_joystick.c)
++    if (GLFW_SDL3_INCLUDE_DIR)
++        target_include_directories(glfw PRIVATE "${GLFW_SDL3_INCLUDE_DIR}")
++    endif()
++endif()
++
+ if (GLFW_BUILD_X11 OR GLFW_BUILD_WAYLAND)
+     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+         target_sources(glfw PRIVATE linux_joystick.h linux_joystick.c)
+@@ -266,7 +275,7 @@ if (MSVC OR CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
+ endif()
+ 
+ # Workaround for -std=c99 on Linux disabling _DEFAULT_SOURCE (POSIX 2008 and more)
+-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
++if (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR EMSCRIPTEN)
+     target_compile_definitions(glfw PRIVATE _DEFAULT_SOURCE)
+ endif()
+ 
+diff --git a/src/init.c b/src/init.c
+index 19b4db8d..d7ae4e1d 100644
+--- a/src/init.c
++++ b/src/init.c
+@@ -462,6 +462,10 @@ GLFWAPI void glfwInitHint(int hint, int value)
+         case GLFW_WAYLAND_LIBDECOR:
+             _glfwInitHints.wl.libdecorMode = value;
+             return;
++        case GLFW_MANAGE_PREEDIT_CANDIDATE:
++        case GLFW_X11_ONTHESPOT:
++            // LWJGL's GLFW fork: input method hints, which no platform here has anything to do with
++            return;
+     }
+ 
+     _glfwInputError(GLFW_INVALID_ENUM,
+diff --git a/src/input.c b/src/input.c
+index f0b29c38..05f2ff8a 100644
+--- a/src/input.c
++++ b/src/input.c
+@@ -577,6 +577,10 @@ GLFWAPI int glfwGetInputMode(GLFWwindow* handle, int mode)
+             return window->rawMouseMotion;
+         case GLFW_UNLIMITED_MOUSE_BUTTONS:
+             return window->disableMouseButtonLimit;
++#if defined(_GLFW_SDL3)
++        case GLFW_IME:
++            return window->sdl3.imeEnabled;
++#endif
+     }
+ 
+     _glfwInputError(GLFW_INVALID_ENUM, "Invalid input mode 0x%08X", mode);
+@@ -690,6 +694,14 @@ GLFWAPI void glfwSetInputMode(GLFWwindow* handle, int mode, int value)
+             window->disableMouseButtonLimit = value ? GLFW_TRUE : GLFW_FALSE;
+             return;
+         }
++#if defined(_GLFW_SDL3)
++        case GLFW_IME:
++        {
++            // LWJGL's GLFW fork. Text input stays on regardless: the browser composes text in the page itself.
++            window->sdl3.imeEnabled = value ? GLFW_TRUE : GLFW_FALSE;
++            return;
++        }
++#endif
+     }
+ 
+     _glfwInputError(GLFW_INVALID_ENUM, "Invalid input mode 0x%08X", mode);
+diff --git a/src/platform.c b/src/platform.c
+index 9055c33d..c8175db1 100644
+--- a/src/platform.c
++++ b/src/platform.c
+@@ -56,6 +56,9 @@ static const struct
+ #if defined(_GLFW_X11)
+     { GLFW_PLATFORM_X11, _glfwConnectX11 },
+ #endif
++#if defined(_GLFW_SDL3)
++    { GLFW_PLATFORM_SDL3, _glfwConnectSDL3 },
++#endif
+ };
+ 
+ GLFWbool _glfwSelectPlatform(int desiredID, _GLFWplatform* platform)
+@@ -68,6 +71,7 @@ GLFWbool _glfwSelectPlatform(int desiredID, _GLFWplatform* platform)
+         desiredID != GLFW_PLATFORM_COCOA &&
+         desiredID != GLFW_PLATFORM_WAYLAND &&
+         desiredID != GLFW_PLATFORM_X11 &&
++        desiredID != GLFW_PLATFORM_SDL3 &&
+         desiredID != GLFW_PLATFORM_NULL)
+     {
+         _glfwInputError(GLFW_INVALID_ENUM, "Invalid platform ID 0x%08X", desiredID);
+@@ -147,6 +151,7 @@ GLFWAPI int glfwPlatformSupported(int platformID)
+         platformID != GLFW_PLATFORM_COCOA &&
+         platformID != GLFW_PLATFORM_WAYLAND &&
+         platformID != GLFW_PLATFORM_X11 &&
++        platformID != GLFW_PLATFORM_SDL3 &&
+         platformID != GLFW_PLATFORM_NULL)
+     {
+         _glfwInputError(GLFW_INVALID_ENUM, "Invalid platform ID 0x%08X", platformID);
+@@ -181,6 +186,9 @@ GLFWAPI const char* glfwGetVersionString(void)
+ #endif
+ #if defined(_GLFW_X11)
+         " X11 GLX"
++#endif
++#if defined(_GLFW_SDL3)
++        " SDL3"
+ #endif
+         " Null"
+         " EGL"
+diff --git a/src/platform.h b/src/platform.h
+index 6cd8d45f..1a40c450 100644
+--- a/src/platform.h
++++ b/src/platform.h
+@@ -90,6 +90,19 @@
+  #define GLFW_GLX_LIBRARY_CONTEXT_STATE
+ #endif
+ 
++#if defined(_GLFW_SDL3)
++ #include "sdl3_platform.h"
++#else
++ #define GLFW_SDL3_WINDOW_STATE
++ #define GLFW_SDL3_MONITOR_STATE
++ #define GLFW_SDL3_CURSOR_STATE
++ #define GLFW_SDL3_LIBRARY_WINDOW_STATE
++ #define GLFW_SDL3_CONTEXT_STATE
++ #define GLFW_SDL3_LIBRARY_CONTEXT_STATE
++ #define GLFW_SDL3_JOYSTICK_STATE
++ #define GLFW_SDL3_LIBRARY_JOYSTICK_STATE
++#endif
++
+ #include "null_joystick.h"
+ 
+ #if defined(_GLFW_WIN32)
+@@ -122,6 +135,7 @@
+         GLFW_COCOA_WINDOW_STATE \
+         GLFW_WAYLAND_WINDOW_STATE \
+         GLFW_X11_WINDOW_STATE \
++        GLFW_SDL3_WINDOW_STATE \
+         GLFW_NULL_WINDOW_STATE \
+ 
+ #define GLFW_PLATFORM_MONITOR_STATE \
+@@ -129,6 +143,7 @@
+         GLFW_COCOA_MONITOR_STATE \
+         GLFW_WAYLAND_MONITOR_STATE \
+         GLFW_X11_MONITOR_STATE \
++        GLFW_SDL3_MONITOR_STATE \
+         GLFW_NULL_MONITOR_STATE \
+ 
+ #define GLFW_PLATFORM_CURSOR_STATE \
+@@ -136,34 +151,40 @@
+         GLFW_COCOA_CURSOR_STATE \
+         GLFW_WAYLAND_CURSOR_STATE \
+         GLFW_X11_CURSOR_STATE \
++        GLFW_SDL3_CURSOR_STATE \
+         GLFW_NULL_CURSOR_STATE \
+ 
+ #define GLFW_PLATFORM_JOYSTICK_STATE \
+         GLFW_WIN32_JOYSTICK_STATE \
+         GLFW_COCOA_JOYSTICK_STATE \
+-        GLFW_LINUX_JOYSTICK_STATE
++        GLFW_LINUX_JOYSTICK_STATE \
++        GLFW_SDL3_JOYSTICK_STATE
+ 
+ #define GLFW_PLATFORM_LIBRARY_WINDOW_STATE \
+         GLFW_WIN32_LIBRARY_WINDOW_STATE \
+         GLFW_COCOA_LIBRARY_WINDOW_STATE \
+         GLFW_WAYLAND_LIBRARY_WINDOW_STATE \
+         GLFW_X11_LIBRARY_WINDOW_STATE \
++        GLFW_SDL3_LIBRARY_WINDOW_STATE \
+         GLFW_NULL_LIBRARY_WINDOW_STATE \
+ 
+ #define GLFW_PLATFORM_LIBRARY_JOYSTICK_STATE \
+         GLFW_WIN32_LIBRARY_JOYSTICK_STATE \
+         GLFW_COCOA_LIBRARY_JOYSTICK_STATE \
+-        GLFW_LINUX_LIBRARY_JOYSTICK_STATE
++        GLFW_LINUX_LIBRARY_JOYSTICK_STATE \
++        GLFW_SDL3_LIBRARY_JOYSTICK_STATE
+ 
+ #define GLFW_PLATFORM_CONTEXT_STATE \
+         GLFW_WGL_CONTEXT_STATE \
+         GLFW_NSGL_CONTEXT_STATE \
+-        GLFW_GLX_CONTEXT_STATE
++        GLFW_GLX_CONTEXT_STATE \
++        GLFW_SDL3_CONTEXT_STATE
+ 
+ #define GLFW_PLATFORM_LIBRARY_CONTEXT_STATE \
+         GLFW_WGL_LIBRARY_CONTEXT_STATE \
+         GLFW_NSGL_LIBRARY_CONTEXT_STATE \
+-        GLFW_GLX_LIBRARY_CONTEXT_STATE
++        GLFW_GLX_LIBRARY_CONTEXT_STATE \
++        GLFW_SDL3_LIBRARY_CONTEXT_STATE
+ 
+ #if defined(_WIN32)
+  #define GLFW_BUILD_WIN32_THREAD
+diff --git a/src/vulkan.c b/src/vulkan.c
+index 4284433b..32a6b273 100644
+--- a/src/vulkan.c
++++ b/src/vulkan.c
+@@ -85,6 +85,19 @@ GLFWbool _glfwInitVulkan(int mode)
+ 
+     if (_glfw.hints.init.vulkanLoader)
+         _glfw.vk.GetInstanceProcAddr = _glfw.hints.init.vulkanLoader;
++#if defined(_GLFW_SDL3)
++    else if (_glfw.platform.platformID == GLFW_PLATFORM_SDL3)
++    {
++        // SDL loads (or, statically linked, has) the loader: no dlopen
++        _glfw.vk.GetInstanceProcAddr = _glfwGetVulkanLoaderSDL3();
++        if (!_glfw.vk.GetInstanceProcAddr)
++        {
++            if (mode == _GLFW_REQUIRE_LOADER)
++                _glfwInputError(GLFW_API_UNAVAILABLE, "Vulkan: SDL has no Vulkan loader: %s", SDL_GetError());
++            return GLFW_FALSE;
++        }
++    }
++#endif
+     else
+     {
+ #if defined(_GLFW_VULKAN_LIBRARY)
+@@ -275,7 +288,8 @@ GLFWAPI const char** glfwGetRequiredInstanceExtensions(uint32_t* count)
+     if (!_glfw.vk.extensions[0])
+         return NULL;
+ 
+-    *count = 2;
++    // Not every platform needs two (SDL3's emscripten surfaces need only VK_KHR_surface)
++    *count = _glfw.vk.extensions[1] ? 2 : 1;
+     return (const char**) _glfw.vk.extensions;
+ }
+ 
+diff --git a/src/window.c b/src/window.c
+index 5f77b5a3..c7a35857 100644
+--- a/src/window.c
++++ b/src/window.c
+@@ -388,6 +388,9 @@ GLFWAPI void glfwWindowHint(int hint, int value)
+         case GLFW_COCOA_RETINA_FRAMEBUFFER:
+             _glfw.hints.window.scaleFramebuffer = value;
+             return;
++        case GLFW_SOFT_FULLSCREEN:
++            // LWJGL's GLFW fork: fullscreen keeps the video mode, which is the only kind of fullscreen here
++            return;
+         case GLFW_CENTER_CURSOR:
+             _glfw.hints.window.centerCursor = value;
+             return;
+diff --git a/src/sdl3_context.c b/src/sdl3_context.c
+new file mode 100644
+index 00000000..bc6b0c19
+--- /dev/null
++++ b/src/sdl3_context.c
+@@ -0,0 +1,185 @@
++//========================================================================
++// GLFW 3.6 SDL3 - www.glfw.org
++//------------------------------------------------------------------------
++// Copyright (c) 2026 ikvm-wasm contributors
++//
++// This software is provided 'as-is', without any express or implied
++// warranty. In no event will the authors be held liable for any damages
++// arising from the use of this software.
++//
++// Permission is granted to anyone to use this software for any purpose,
++// including commercial applications, and to alter it and redistribute it
++// freely, subject to the following restrictions:
++//
++// 1. The origin of this software must not be misrepresented; you must not
++//    claim that you wrote the original software. If you use this software
++//    in a product, an acknowledgment in the product documentation would
++//    be appreciated but is not required.
++//
++// 2. Altered source versions must be plainly marked as such, and must not
++//    be misrepresented as being the original software.
++//
++// 3. This notice may not be removed or altered from any source
++//    distribution.
++//
++//========================================================================
++
++#include "internal.h"
++
++#if defined(_GLFW_SDL3)
++
++static void makeContextCurrentSDL3(_GLFWwindow* window)
++{
++    if (window)
++    {
++        if (!SDL_GL_MakeCurrent(window->sdl3.handle, window->context.sdl3.handle))
++        {
++            _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to make the context current: %s", SDL_GetError());
++            return;
++        }
++    }
++    else
++    {
++        if (!SDL_GL_MakeCurrent(NULL, NULL))
++        {
++            _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to clear the current context: %s", SDL_GetError());
++            return;
++        }
++    }
++
++    _glfwPlatformSetTls(&_glfw.contextSlot, window);
++}
++
++static void swapBuffersSDL3(_GLFWwindow* window)
++{
++    if (!SDL_GL_SwapWindow(window->sdl3.handle))
++        _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to swap buffers: %s", SDL_GetError());
++}
++
++static void swapIntervalSDL3(int interval)
++{
++    SDL_GL_SetSwapInterval(interval);
++}
++
++static int extensionSupportedSDL3(const char* extension)
++{
++    return SDL_GL_ExtensionSupported(extension);
++}
++
++static GLFWglproc getProcAddressSDL3(const char* procname)
++{
++    return (GLFWglproc) SDL_GL_GetProcAddress(procname);
++}
++
++static void destroyContextSDL3(_GLFWwindow* window)
++{
++    if (window->context.sdl3.handle)
++    {
++        SDL_GL_DestroyContext(window->context.sdl3.handle);
++        window->context.sdl3.handle = NULL;
++    }
++}
++
++static void setBits(SDL_GLAttr attr, int bits)
++{
++    // GLFW_DONT_CARE leaves SDL's default
++    if (bits != GLFW_DONT_CARE)
++        SDL_GL_SetAttribute(attr, bits);
++}
++
++//////////////////////////////////////////////////////////////////////////
++//////                       GLFW internal API                      //////
++//////////////////////////////////////////////////////////////////////////
++
++// Before the window exists: SDL reads the framebuffer and context attributes when it creates the window's surface
++void _glfwSetContextAttributesSDL3(const _GLFWctxconfig* ctxconfig, const _GLFWfbconfig* fbconfig)
++{
++    SDL_GL_ResetAttributes();
++
++    setBits(SDL_GL_RED_SIZE, fbconfig->redBits);
++    setBits(SDL_GL_GREEN_SIZE, fbconfig->greenBits);
++    setBits(SDL_GL_BLUE_SIZE, fbconfig->blueBits);
++    setBits(SDL_GL_ALPHA_SIZE, fbconfig->alphaBits);
++    setBits(SDL_GL_DEPTH_SIZE, fbconfig->depthBits);
++    setBits(SDL_GL_STENCIL_SIZE, fbconfig->stencilBits);
++    setBits(SDL_GL_ACCUM_RED_SIZE, fbconfig->accumRedBits);
++    setBits(SDL_GL_ACCUM_GREEN_SIZE, fbconfig->accumGreenBits);
++    setBits(SDL_GL_ACCUM_BLUE_SIZE, fbconfig->accumBlueBits);
++    setBits(SDL_GL_ACCUM_ALPHA_SIZE, fbconfig->accumAlphaBits);
++    SDL_GL_SetAttribute(SDL_GL_STEREO, fbconfig->stereo);
++    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, fbconfig->doublebuffer);
++    if (fbconfig->samples != GLFW_DONT_CARE && fbconfig->samples > 0)
++    {
++        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
++        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, fbconfig->samples);
++    }
++    SDL_GL_SetAttribute(SDL_GL_FRAMEBUFFER_SRGB_CAPABLE, fbconfig->sRGB);
++
++    int profile = 0;
++    if (ctxconfig->client == GLFW_OPENGL_ES_API)
++        profile = SDL_GL_CONTEXT_PROFILE_ES;
++    else if (ctxconfig->profile == GLFW_OPENGL_CORE_PROFILE)
++        profile = SDL_GL_CONTEXT_PROFILE_CORE;
++    else if (ctxconfig->profile == GLFW_OPENGL_COMPAT_PROFILE)
++        profile = SDL_GL_CONTEXT_PROFILE_COMPATIBILITY;
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, profile);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, ctxconfig->major);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, ctxconfig->minor);
++
++    int flags = 0;
++    if (ctxconfig->forward)
++        flags |= SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG;
++    if (ctxconfig->debug)
++        flags |= SDL_GL_CONTEXT_DEBUG_FLAG;
++    if (ctxconfig->robustness)
++    {
++        flags |= SDL_GL_CONTEXT_ROBUST_ACCESS_FLAG;
++        SDL_GL_SetAttribute(SDL_GL_CONTEXT_RESET_NOTIFICATION,
++                            ctxconfig->robustness == GLFW_LOSE_CONTEXT_ON_RESET ?
++                                SDL_GL_CONTEXT_RESET_LOSE_CONTEXT : SDL_GL_CONTEXT_RESET_NO_NOTIFICATION);
++    }
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, flags);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_NO_ERROR, ctxconfig->noerror);
++    if (ctxconfig->release == GLFW_RELEASE_BEHAVIOR_NONE)
++        SDL_GL_SetAttribute(SDL_GL_CONTEXT_RELEASE_BEHAVIOR, SDL_GL_CONTEXT_RELEASE_BEHAVIOR_NONE);
++    else if (ctxconfig->release == GLFW_RELEASE_BEHAVIOR_FLUSH)
++        SDL_GL_SetAttribute(SDL_GL_CONTEXT_RELEASE_BEHAVIOR, SDL_GL_CONTEXT_RELEASE_BEHAVIOR_FLUSH);
++}
++
++GLFWbool _glfwCreateContextSDL3(_GLFWwindow* window,
++                                const _GLFWctxconfig* ctxconfig,
++                                const _GLFWfbconfig* fbconfig)
++{
++    SDL_GLContext previous = SDL_GL_GetCurrentContext();
++    SDL_Window* previousWindow = SDL_GL_GetCurrentWindow();
++
++    if (ctxconfig->share)
++    {
++        // SDL shares with whatever is current
++        SDL_GL_MakeCurrent(ctxconfig->share->sdl3.handle, ctxconfig->share->context.sdl3.handle);
++        SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
++    }
++    else
++        SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
++
++    window->context.sdl3.handle = SDL_GL_CreateContext(window->sdl3.handle);
++    if (!window->context.sdl3.handle)
++    {
++        _glfwInputError(GLFW_VERSION_UNAVAILABLE, "SDL3: Failed to create the OpenGL context: %s", SDL_GetError());
++        return GLFW_FALSE;
++    }
++
++    // SDL made the new context current; GLFW leaves the current context alone until glfwMakeContextCurrent
++    SDL_GL_MakeCurrent(previousWindow, previous);
++
++    window->context.makeCurrent = makeContextCurrentSDL3;
++    window->context.swapBuffers = swapBuffersSDL3;
++    window->context.swapInterval = swapIntervalSDL3;
++    window->context.extensionSupported = extensionSupportedSDL3;
++    window->context.getProcAddress = getProcAddressSDL3;
++    window->context.destroy = destroyContextSDL3;
++    return GLFW_TRUE;
++}
++
++#endif // _GLFW_SDL3
++
+diff --git a/src/sdl3_init.c b/src/sdl3_init.c
+new file mode 100644
+index 00000000..07e3a81a
+--- /dev/null
++++ b/src/sdl3_init.c
+@@ -0,0 +1,245 @@
++//========================================================================
++// GLFW 3.6 SDL3 - www.glfw.org
++//------------------------------------------------------------------------
++// Copyright (c) 2026 ikvm-wasm contributors
++//
++// This software is provided 'as-is', without any express or implied
++// warranty. In no event will the authors be held liable for any damages
++// arising from the use of this software.
++//
++// Permission is granted to anyone to use this software for any purpose,
++// including commercial applications, and to alter it and redistribute it
++// freely, subject to the following restrictions:
++//
++// 1. The origin of this software must not be misrepresented; you must not
++//    claim that you wrote the original software. If you use this software
++//    in a product, an acknowledgment in the product documentation would
++//    be appreciated but is not required.
++//
++// 2. Altered source versions must be plainly marked as such, and must not
++//    be misrepresented as being the original software.
++//
++// 3. This notice may not be removed or altered from any source
++//    distribution.
++//
++//========================================================================
++
++#include "internal.h"
++
++#if defined(_GLFW_SDL3)
++
++#include <stdlib.h>
++#include <string.h>
++
++static void createKeyTables(void)
++{
++    memset(_glfw.sdl3.keycodes, -1, sizeof(_glfw.sdl3.keycodes));
++    memset(_glfw.sdl3.scancodes, -1, sizeof(_glfw.sdl3.scancodes));
++
++    for (int i = 0;  i < 26;  i++)
++        _glfw.sdl3.keycodes[SDL_SCANCODE_A + i] = GLFW_KEY_A + i;
++    // SDL orders the digit row 1..9, 0
++    for (int i = 0;  i < 9;  i++)
++        _glfw.sdl3.keycodes[SDL_SCANCODE_1 + i] = GLFW_KEY_1 + i;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_0] = GLFW_KEY_0;
++    for (int i = 0;  i < 12;  i++)
++        _glfw.sdl3.keycodes[SDL_SCANCODE_F1 + i] = GLFW_KEY_F1 + i;
++    for (int i = 0;  i < 12;  i++)
++        _glfw.sdl3.keycodes[SDL_SCANCODE_F13 + i] = GLFW_KEY_F13 + i;
++    // SDL orders the keypad digits 1..9, 0
++    for (int i = 0;  i < 9;  i++)
++        _glfw.sdl3.keycodes[SDL_SCANCODE_KP_1 + i] = GLFW_KEY_KP_1 + i;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_KP_0] = GLFW_KEY_KP_0;
++
++    _glfw.sdl3.keycodes[SDL_SCANCODE_RETURN]          = GLFW_KEY_ENTER;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_ESCAPE]          = GLFW_KEY_ESCAPE;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_BACKSPACE]       = GLFW_KEY_BACKSPACE;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_TAB]             = GLFW_KEY_TAB;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_SPACE]           = GLFW_KEY_SPACE;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_MINUS]           = GLFW_KEY_MINUS;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_EQUALS]          = GLFW_KEY_EQUAL;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_LEFTBRACKET]     = GLFW_KEY_LEFT_BRACKET;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_RIGHTBRACKET]    = GLFW_KEY_RIGHT_BRACKET;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_BACKSLASH]       = GLFW_KEY_BACKSLASH;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_NONUSHASH]       = GLFW_KEY_BACKSLASH;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_SEMICOLON]       = GLFW_KEY_SEMICOLON;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_APOSTROPHE]      = GLFW_KEY_APOSTROPHE;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_GRAVE]           = GLFW_KEY_GRAVE_ACCENT;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_COMMA]           = GLFW_KEY_COMMA;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_PERIOD]          = GLFW_KEY_PERIOD;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_SLASH]           = GLFW_KEY_SLASH;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_CAPSLOCK]        = GLFW_KEY_CAPS_LOCK;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_PRINTSCREEN]     = GLFW_KEY_PRINT_SCREEN;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_SCROLLLOCK]      = GLFW_KEY_SCROLL_LOCK;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_PAUSE]           = GLFW_KEY_PAUSE;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_INSERT]          = GLFW_KEY_INSERT;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_HOME]            = GLFW_KEY_HOME;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_PAGEUP]          = GLFW_KEY_PAGE_UP;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_DELETE]          = GLFW_KEY_DELETE;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_END]             = GLFW_KEY_END;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_PAGEDOWN]        = GLFW_KEY_PAGE_DOWN;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_RIGHT]           = GLFW_KEY_RIGHT;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_LEFT]            = GLFW_KEY_LEFT;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_DOWN]            = GLFW_KEY_DOWN;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_UP]              = GLFW_KEY_UP;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_NUMLOCKCLEAR]    = GLFW_KEY_NUM_LOCK;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_KP_DIVIDE]       = GLFW_KEY_KP_DIVIDE;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_KP_MULTIPLY]     = GLFW_KEY_KP_MULTIPLY;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_KP_MINUS]        = GLFW_KEY_KP_SUBTRACT;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_KP_PLUS]         = GLFW_KEY_KP_ADD;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_KP_ENTER]        = GLFW_KEY_KP_ENTER;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_KP_PERIOD]       = GLFW_KEY_KP_DECIMAL;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_KP_COMMA]        = GLFW_KEY_KP_DECIMAL;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_KP_EQUALS]       = GLFW_KEY_KP_EQUAL;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_NONUSBACKSLASH]  = GLFW_KEY_WORLD_2;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_INTERNATIONAL1]  = GLFW_KEY_WORLD_1;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_APPLICATION]     = GLFW_KEY_MENU;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_MENU]            = GLFW_KEY_MENU;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_LCTRL]           = GLFW_KEY_LEFT_CONTROL;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_LSHIFT]          = GLFW_KEY_LEFT_SHIFT;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_LALT]            = GLFW_KEY_LEFT_ALT;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_LGUI]            = GLFW_KEY_LEFT_SUPER;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_RCTRL]           = GLFW_KEY_RIGHT_CONTROL;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_RSHIFT]          = GLFW_KEY_RIGHT_SHIFT;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_RALT]            = GLFW_KEY_RIGHT_ALT;
++    _glfw.sdl3.keycodes[SDL_SCANCODE_RGUI]            = GLFW_KEY_RIGHT_SUPER;
++
++    // The reverse: the first SDL scancode for each GLFW key
++    for (int scancode = SDL_SCANCODE_COUNT - 1;  scancode >= 0;  scancode--)
++    {
++        if (_glfw.sdl3.keycodes[scancode] > 0)
++            _glfw.sdl3.scancodes[_glfw.sdl3.keycodes[scancode]] = (short) scancode;
++    }
++    _glfw.sdl3.scancodes[GLFW_KEY_BACKSLASH] = SDL_SCANCODE_BACKSLASH;
++    _glfw.sdl3.scancodes[GLFW_KEY_KP_DECIMAL] = SDL_SCANCODE_KP_PERIOD;
++    _glfw.sdl3.scancodes[GLFW_KEY_MENU] = SDL_SCANCODE_APPLICATION;
++}
++
++//////////////////////////////////////////////////////////////////////////
++//////                       GLFW platform API                      //////
++//////////////////////////////////////////////////////////////////////////
++
++GLFWbool _glfwConnectSDL3(int platformID, _GLFWplatform* platform)
++{
++    const _GLFWplatform sdl3 =
++    {
++        .platformID = GLFW_PLATFORM_SDL3,
++        .init = _glfwInitSDL3,
++        .terminate = _glfwTerminateSDL3,
++        .getCursorPos = _glfwGetCursorPosSDL3,
++        .setCursorPos = _glfwSetCursorPosSDL3,
++        .setCursorMode = _glfwSetCursorModeSDL3,
++        .setRawMouseMotion = _glfwSetRawMouseMotionSDL3,
++        .rawMouseMotionSupported = _glfwRawMouseMotionSupportedSDL3,
++        .createCursor = _glfwCreateCursorSDL3,
++        .createStandardCursor = _glfwCreateStandardCursorSDL3,
++        .destroyCursor = _glfwDestroyCursorSDL3,
++        .setCursor = _glfwSetCursorSDL3,
++        .getScancodeName = _glfwGetScancodeNameSDL3,
++        .getKeyScancode = _glfwGetKeyScancodeSDL3,
++        .setClipboardString = _glfwSetClipboardStringSDL3,
++        .getClipboardString = _glfwGetClipboardStringSDL3,
++        .initJoysticks = _glfwInitJoysticksSDL3,
++        .terminateJoysticks = _glfwTerminateJoysticksSDL3,
++        .pollJoystick = _glfwPollJoystickSDL3,
++        .getMappingName = _glfwGetMappingNameSDL3,
++        .updateGamepadGUID = _glfwUpdateGamepadGUIDSDL3,
++        .freeMonitor = _glfwFreeMonitorSDL3,
++        .getMonitorPos = _glfwGetMonitorPosSDL3,
++        .getMonitorContentScale = _glfwGetMonitorContentScaleSDL3,
++        .getMonitorWorkarea = _glfwGetMonitorWorkareaSDL3,
++        .getVideoModes = _glfwGetVideoModesSDL3,
++        .getVideoMode = _glfwGetVideoModeSDL3,
++        .getGammaRamp = _glfwGetGammaRampSDL3,
++        .setGammaRamp = _glfwSetGammaRampSDL3,
++        .createWindow = _glfwCreateWindowSDL3,
++        .destroyWindow = _glfwDestroyWindowSDL3,
++        .setWindowTitle = _glfwSetWindowTitleSDL3,
++        .setWindowIcon = _glfwSetWindowIconSDL3,
++        .getWindowPos = _glfwGetWindowPosSDL3,
++        .setWindowPos = _glfwSetWindowPosSDL3,
++        .getWindowSize = _glfwGetWindowSizeSDL3,
++        .setWindowSize = _glfwSetWindowSizeSDL3,
++        .setWindowSizeLimits = _glfwSetWindowSizeLimitsSDL3,
++        .setWindowAspectRatio = _glfwSetWindowAspectRatioSDL3,
++        .getFramebufferSize = _glfwGetFramebufferSizeSDL3,
++        .getWindowFrameSize = _glfwGetWindowFrameSizeSDL3,
++        .getWindowContentScale = _glfwGetWindowContentScaleSDL3,
++        .iconifyWindow = _glfwIconifyWindowSDL3,
++        .restoreWindow = _glfwRestoreWindowSDL3,
++        .maximizeWindow = _glfwMaximizeWindowSDL3,
++        .showWindow = _glfwShowWindowSDL3,
++        .hideWindow = _glfwHideWindowSDL3,
++        .requestWindowAttention = _glfwRequestWindowAttentionSDL3,
++        .focusWindow = _glfwFocusWindowSDL3,
++        .setWindowMonitor = _glfwSetWindowMonitorSDL3,
++        .windowFocused = _glfwWindowFocusedSDL3,
++        .windowIconified = _glfwWindowIconifiedSDL3,
++        .windowVisible = _glfwWindowVisibleSDL3,
++        .windowMaximized = _glfwWindowMaximizedSDL3,
++        .windowHovered = _glfwWindowHoveredSDL3,
++        .framebufferTransparent = _glfwFramebufferTransparentSDL3,
++        .getWindowOpacity = _glfwGetWindowOpacitySDL3,
++        .setWindowResizable = _glfwSetWindowResizableSDL3,
++        .setWindowDecorated = _glfwSetWindowDecoratedSDL3,
++        .setWindowFloating = _glfwSetWindowFloatingSDL3,
++        .setWindowOpacity = _glfwSetWindowOpacitySDL3,
++        .setWindowMousePassthrough = _glfwSetWindowMousePassthroughSDL3,
++        .pollEvents = _glfwPollEventsSDL3,
++        .waitEvents = _glfwWaitEventsSDL3,
++        .waitEventsTimeout = _glfwWaitEventsTimeoutSDL3,
++        .postEmptyEvent = _glfwPostEmptyEventSDL3,
++        .getEGLPlatform = _glfwGetEGLPlatformSDL3,
++        .getEGLNativeDisplay = _glfwGetEGLNativeDisplaySDL3,
++        .getEGLNativeWindow = _glfwGetEGLNativeWindowSDL3,
++        .getRequiredInstanceExtensions = _glfwGetRequiredInstanceExtensionsSDL3,
++        .getPhysicalDevicePresentationSupport = _glfwGetPhysicalDevicePresentationSupportSDL3,
++        .createWindowSurface = _glfwCreateWindowSurfaceSDL3
++    };
++
++    *platform = sdl3;
++    return GLFW_TRUE;
++}
++
++int _glfwInitSDL3(void)
++{
++    createKeyTables();
++
++#if defined(__EMSCRIPTEN__)
++    // The page's keyboard reaches the game wherever focus is (and synthetic events on document do too), and the
++    // canvas is the one the page calls #canvas, like the GLFW port before this did. An application may set these first.
++    SDL_SetHintWithPriority(SDL_HINT_EMSCRIPTEN_KEYBOARD_ELEMENT, "#document", SDL_HINT_DEFAULT);
++    SDL_SetHintWithPriority(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR, "#canvas", SDL_HINT_DEFAULT);
++#endif
++
++    if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS))
++    {
++        _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to initialize video: %s", SDL_GetError());
++        return GLFW_FALSE;
++    }
++    _glfw.sdl3.initializedVideo = GLFW_TRUE;
++
++    _glfw.sdl3.emptyEventType = SDL_RegisterEvents(1);
++    _glfwPollMonitorsSDL3();
++    return GLFW_TRUE;
++}
++
++void _glfwTerminateSDL3(void)
++{
++    _glfw_free(_glfw.sdl3.clipboardString);
++    _glfw.sdl3.clipboardString = NULL;
++    for (int i = 0;  i < _glfw.sdl3.dropCount;  i++)
++        _glfw_free(_glfw.sdl3.dropPaths[i]);
++    _glfw_free(_glfw.sdl3.dropPaths);
++    _glfw.sdl3.dropPaths = NULL;
++    _glfw.sdl3.dropCount = 0;
++
++    if (_glfw.sdl3.initializedVideo)
++    {
++        SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS);
++        _glfw.sdl3.initializedVideo = GLFW_FALSE;
++    }
++}
++
++#endif // _GLFW_SDL3
++
+diff --git a/src/sdl3_joystick.c b/src/sdl3_joystick.c
+new file mode 100644
+index 00000000..5f9ecc3c
+--- /dev/null
++++ b/src/sdl3_joystick.c
+@@ -0,0 +1,182 @@
++//========================================================================
++// GLFW 3.6 SDL3 - www.glfw.org
++//------------------------------------------------------------------------
++// Copyright (c) 2026 ikvm-wasm contributors
++//
++// This software is provided 'as-is', without any express or implied
++// warranty. In no event will the authors be held liable for any damages
++// arising from the use of this software.
++//
++// Permission is granted to anyone to use this software for any purpose,
++// including commercial applications, and to alter it and redistribute it
++// freely, subject to the following restrictions:
++//
++// 1. The origin of this software must not be misrepresented; you must not
++//    claim that you wrote the original software. If you use this software
++//    in a product, an acknowledgment in the product documentation would
++//    be appreciated but is not required.
++//
++// 2. Altered source versions must be plainly marked as such, and must not
++//    be misrepresented as being the original software.
++//
++// 3. This notice may not be removed or altered from any source
++//    distribution.
++//
++//========================================================================
++
++#include "internal.h"
++
++#if defined(_GLFW_SDL3)
++
++#include <stdio.h>
++#include <string.h>
++
++// GLFW matches gamepad mappings against this platform name
++#define _GLFW_SDL3_MAPPING_NAME "SDL3"
++
++static _GLFWjoystick* findJoystick(SDL_JoystickID id)
++{
++    for (int jid = 0;  jid <= GLFW_JOYSTICK_LAST;  jid++)
++    {
++        _GLFWjoystick* js = _glfw.joysticks + jid;
++        if (js->connected && js->sdl3.id == id)
++            return js;
++    }
++    return NULL;
++}
++
++//////////////////////////////////////////////////////////////////////////
++//////                       GLFW internal API                      //////
++//////////////////////////////////////////////////////////////////////////
++
++void _glfwJoystickAddedSDL3(SDL_JoystickID id)
++{
++    if (!_glfw.joysticksInitialized || findJoystick(id))
++        return;
++
++    SDL_Joystick* handle = SDL_OpenJoystick(id);
++    if (!handle)
++        return;
++
++    char guid[33];
++    SDL_GUIDToString(SDL_GetJoystickGUID(handle), guid, sizeof(guid));
++
++    // SDL knows the layout of browser "standard" gamepads: give GLFW the same mapping, in the same format
++    if (SDL_IsGamepad(id))
++    {
++        char* mapping = SDL_GetGamepadMappingForID(id);
++        if (mapping)
++        {
++            char* line = _glfw_calloc(strlen(mapping) + 64, 1);
++            // SDL's mapping starts with its own GUID string; GLFW keys on the joystick's GUID, which is the same
++            snprintf(line, strlen(mapping) + 64, "%s%splatform:" _GLFW_SDL3_MAPPING_NAME ",",
++                     mapping, mapping[strlen(mapping) - 1] == ',' ? "" : ",");
++            glfwUpdateGamepadMappings(line);
++            _glfw_free(line);
++            SDL_free(mapping);
++        }
++    }
++
++    const char* name = SDL_GetJoystickName(handle);
++    _GLFWjoystick* js = _glfwAllocJoystick(name ? name : "Gamepad", guid,
++                                           SDL_GetNumJoystickAxes(handle),
++                                           SDL_GetNumJoystickButtons(handle),
++                                           SDL_GetNumJoystickHats(handle));
++    if (!js)
++    {
++        SDL_CloseJoystick(handle);
++        return;
++    }
++
++    js->sdl3.handle = handle;
++    js->sdl3.id = id;
++    _glfwInputJoystick(js, GLFW_CONNECTED);
++}
++
++void _glfwJoystickRemovedSDL3(SDL_JoystickID id)
++{
++    _GLFWjoystick* js = findJoystick(id);
++    if (!js)
++        return;
++
++    SDL_CloseJoystick(js->sdl3.handle);
++    js->sdl3.handle = NULL;
++    _glfwInputJoystick(js, GLFW_DISCONNECTED);
++}
++
++//////////////////////////////////////////////////////////////////////////
++//////                       GLFW platform API                      //////
++//////////////////////////////////////////////////////////////////////////
++
++GLFWbool _glfwInitJoysticksSDL3(void)
++{
++    if (!SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD))
++    {
++        _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to initialize joysticks: %s", SDL_GetError());
++        return GLFW_FALSE;
++    }
++
++    // initJoysticks runs while _glfw.joysticksInitialized is still false; set it so the add below takes
++    _glfw.joysticksInitialized = GLFW_TRUE;
++    int count = 0;
++    SDL_JoystickID* ids = SDL_GetJoysticks(&count);
++    for (int i = 0;  i < count;  i++)
++        _glfwJoystickAddedSDL3(ids[i]);
++    SDL_free(ids);
++    return GLFW_TRUE;
++}
++
++void _glfwTerminateJoysticksSDL3(void)
++{
++    for (int jid = 0;  jid <= GLFW_JOYSTICK_LAST;  jid++)
++    {
++        _GLFWjoystick* js = _glfw.joysticks + jid;
++        if (js->connected && js->sdl3.handle)
++        {
++            SDL_CloseJoystick(js->sdl3.handle);
++            js->sdl3.handle = NULL;
++        }
++    }
++    SDL_QuitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD);
++}
++
++GLFWbool _glfwPollJoystickSDL3(_GLFWjoystick* js, int mode)
++{
++    SDL_Joystick* handle = js->sdl3.handle;
++    if (!handle || !SDL_JoystickConnected(handle))
++        return GLFW_FALSE;
++
++    SDL_UpdateJoysticks();
++
++    if (mode & _GLFW_POLL_AXES)
++    {
++        for (int i = 0;  i < js->axisCount;  i++)
++        {
++            const Sint16 value = SDL_GetJoystickAxis(handle, i);
++            _glfwInputJoystickAxis(js, i, value < 0 ? value / 32768.f : value / 32767.f);
++        }
++    }
++
++    if (mode & _GLFW_POLL_BUTTONS)
++    {
++        for (int i = 0;  i < js->buttonCount;  i++)
++            _glfwInputJoystickButton(js, i, SDL_GetJoystickButton(handle, i) ? GLFW_PRESS : GLFW_RELEASE);
++        // SDL's hat bits are GLFW's
++        for (int i = 0;  i < js->hatCount;  i++)
++            _glfwInputJoystickHat(js, i, (char) SDL_GetJoystickHat(handle, i));
++    }
++
++    return GLFW_TRUE;
++}
++
++const char* _glfwGetMappingNameSDL3(void)
++{
++    return _GLFW_SDL3_MAPPING_NAME;
++}
++
++void _glfwUpdateGamepadGUIDSDL3(char* guid)
++{
++}
++
++#endif // _GLFW_SDL3
++
+diff --git a/src/sdl3_monitor.c b/src/sdl3_monitor.c
+new file mode 100644
+index 00000000..a5e0aef4
+--- /dev/null
++++ b/src/sdl3_monitor.c
+@@ -0,0 +1,176 @@
++//========================================================================
++// GLFW 3.6 SDL3 - www.glfw.org
++//------------------------------------------------------------------------
++// Copyright (c) 2026 ikvm-wasm contributors
++//
++// This software is provided 'as-is', without any express or implied
++// warranty. In no event will the authors be held liable for any damages
++// arising from the use of this software.
++//
++// Permission is granted to anyone to use this software for any purpose,
++// including commercial applications, and to alter it and redistribute it
++// freely, subject to the following restrictions:
++//
++// 1. The origin of this software must not be misrepresented; you must not
++//    claim that you wrote the original software. If you use this software
++//    in a product, an acknowledgment in the product documentation would
++//    be appreciated but is not required.
++//
++// 2. Altered source versions must be plainly marked as such, and must not
++//    be misrepresented as being the original software.
++//
++// 3. This notice may not be removed or altered from any source
++//    distribution.
++//
++//========================================================================
++
++#include "internal.h"
++
++#if defined(_GLFW_SDL3)
++
++#include <math.h>
++#include <string.h>
++
++static GLFWvidmode vidmodeFromDisplayMode(const SDL_DisplayMode* mode)
++{
++    GLFWvidmode result;
++    result.width = mode->w;
++    result.height = mode->h;
++    result.redBits = 8;
++    result.greenBits = 8;
++    result.blueBits = 8;
++    result.refreshRate = mode->refresh_rate > 0.f ? (int) lroundf(mode->refresh_rate) : 60;
++    return result;
++}
++
++//////////////////////////////////////////////////////////////////////////
++//////                       GLFW internal API                      //////
++//////////////////////////////////////////////////////////////////////////
++
++void _glfwPollMonitorsSDL3(void)
++{
++    int count = 0;
++    SDL_DisplayID* displays = SDL_GetDisplays(&count);
++    const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
++
++    for (int i = 0;  i < count;  i++)
++    {
++        const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(displays[i]);
++        const char* name = SDL_GetDisplayName(displays[i]);
++        // Browsers don't say how big the screen is: assume 96 logical pixels to the inch
++        const float density = (mode && mode->pixel_density > 0.f) ? mode->pixel_density : 1.f;
++        const int widthMM = mode ? (int) (mode->w / density * 25.4f / 96.f) : 0;
++        const int heightMM = mode ? (int) (mode->h / density * 25.4f / 96.f) : 0;
++
++        _GLFWmonitor* monitor = _glfwAllocMonitor(name && *name ? name : "Display", widthMM, heightMM);
++        monitor->sdl3.id = displays[i];
++        _glfwInputMonitor(monitor, GLFW_CONNECTED,
++                          displays[i] == primary ? _GLFW_INSERT_FIRST : _GLFW_INSERT_LAST);
++    }
++
++    SDL_free(displays);
++}
++
++//////////////////////////////////////////////////////////////////////////
++//////                       GLFW platform API                      //////
++//////////////////////////////////////////////////////////////////////////
++
++void _glfwFreeMonitorSDL3(_GLFWmonitor* monitor)
++{
++}
++
++void _glfwGetMonitorPosSDL3(_GLFWmonitor* monitor, int* xpos, int* ypos)
++{
++    SDL_Rect bounds = {0};
++    SDL_GetDisplayBounds(monitor->sdl3.id, &bounds);
++    if (xpos)
++        *xpos = bounds.x;
++    if (ypos)
++        *ypos = bounds.y;
++}
++
++void _glfwGetMonitorContentScaleSDL3(_GLFWmonitor* monitor, float* xscale, float* yscale)
++{
++    // GLFW's content scale is pixels per logical unit: the browser's devicePixelRatio
++    const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(monitor->sdl3.id);
++    float scale = mode && mode->pixel_density > 0.f ? mode->pixel_density : 1.f;
++    const float content = SDL_GetDisplayContentScale(monitor->sdl3.id);
++    if (content > 0.f)
++        scale *= content;
++    if (xscale)
++        *xscale = scale;
++    if (yscale)
++        *yscale = scale;
++}
++
++void _glfwGetMonitorWorkareaSDL3(_GLFWmonitor* monitor, int* xpos, int* ypos, int* width, int* height)
++{
++    SDL_Rect area = {0};
++    if (!SDL_GetDisplayUsableBounds(monitor->sdl3.id, &area))
++        SDL_GetDisplayBounds(monitor->sdl3.id, &area);
++    if (xpos)
++        *xpos = area.x;
++    if (ypos)
++        *ypos = area.y;
++    if (width)
++        *width = area.w;
++    if (height)
++        *height = area.h;
++}
++
++GLFWvidmode* _glfwGetVideoModesSDL3(_GLFWmonitor* monitor, int* found)
++{
++    int count = 0;
++    SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(monitor->sdl3.id, &count);
++    GLFWvidmode* result;
++
++    if (!modes || count == 0)
++    {
++        // The browser has one mode: the screen as it is
++        SDL_free(modes);
++        result = _glfw_calloc(1, sizeof(GLFWvidmode));
++        if (!_glfwGetVideoModeSDL3(monitor, result))
++        {
++            _glfw_free(result);
++            *found = 0;
++            return NULL;
++        }
++        *found = 1;
++        return result;
++    }
++
++    result = _glfw_calloc(count, sizeof(GLFWvidmode));
++    for (int i = 0;  i < count;  i++)
++        result[i] = vidmodeFromDisplayMode(modes[i]);
++    SDL_free(modes);
++    *found = count;
++    return result;
++}
++
++GLFWbool _glfwGetVideoModeSDL3(_GLFWmonitor* monitor, GLFWvidmode* mode)
++{
++    const SDL_DisplayMode* current = SDL_GetCurrentDisplayMode(monitor->sdl3.id);
++    if (!current)
++        current = SDL_GetDesktopDisplayMode(monitor->sdl3.id);
++    if (!current)
++    {
++        _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to query the video mode: %s", SDL_GetError());
++        return GLFW_FALSE;
++    }
++    *mode = vidmodeFromDisplayMode(current);
++    return GLFW_TRUE;
++}
++
++GLFWbool _glfwGetGammaRampSDL3(_GLFWmonitor* monitor, GLFWgammaramp* ramp)
++{
++    _glfwInputError(GLFW_FEATURE_UNAVAILABLE, "SDL3: Gamma ramps are not supported");
++    return GLFW_FALSE;
++}
++
++void _glfwSetGammaRampSDL3(_GLFWmonitor* monitor, const GLFWgammaramp* ramp)
++{
++    _glfwInputError(GLFW_FEATURE_UNAVAILABLE, "SDL3: Gamma ramps are not supported");
++}
++
++#endif // _GLFW_SDL3
++
+diff --git a/src/sdl3_platform.h b/src/sdl3_platform.h
+new file mode 100644
+index 00000000..97ee2a71
+--- /dev/null
++++ b/src/sdl3_platform.h
+@@ -0,0 +1,213 @@
++//========================================================================
++// GLFW 3.6 SDL3 - www.glfw.org
++//------------------------------------------------------------------------
++// Copyright (c) 2026 ikvm-wasm contributors
++//
++// This software is provided 'as-is', without any express or implied
++// warranty. In no event will the authors be held liable for any damages
++// arising from the use of this software.
++//
++// Permission is granted to anyone to use this software for any purpose,
++// including commercial applications, and to alter it and redistribute it
++// freely, subject to the following restrictions:
++//
++// 1. The origin of this software must not be misrepresented; you must not
++//    claim that you wrote the original software. If you use this software
++//    in a product, an acknowledgment in the product documentation would
++//    be appreciated but is not required.
++//
++// 2. Altered source versions must be plainly marked as such, and must not
++//    be misrepresented as being the original software.
++//
++// 3. This notice may not be removed or altered from any source
++//    distribution.
++//
++//========================================================================
++//
++// A GLFW platform on top of SDL3: windows, input, OpenGL contexts and Vulkan surfaces all come from SDL. Built for
++// ikvm-wasm, where SDL3 is the browser layer (its emscripten driver, with mesa-wink for GL and Vulkan), so that
++// LWJGL 3's GLFW binding and LWJGL's SDL binding share one window system.
++//
++// SDL_vulkan.h is not included: its Vulkan handle typedefs clash with GLFW's own (internal.h), so the few SDL Vulkan
++// calls are declared in sdl3_window.c with GLFW's types, which have the same ABI.
++
++#include <SDL3/SDL_stdinc.h>
++#include <SDL3/SDL_init.h>
++#include <SDL3/SDL_error.h>
++#include <SDL3/SDL_events.h>
++#include <SDL3/SDL_video.h>
++#include <SDL3/SDL_mouse.h>
++#include <SDL3/SDL_keyboard.h>
++#include <SDL3/SDL_joystick.h>
++#include <SDL3/SDL_gamepad.h>
++#include <SDL3/SDL_clipboard.h>
++#include <SDL3/SDL_hints.h>
++#include <SDL3/SDL_surface.h>
++
++#define GLFW_SDL3_WINDOW_STATE          _GLFWwindowSDL3 sdl3;
++#define GLFW_SDL3_LIBRARY_WINDOW_STATE  _GLFWlibrarySDL3 sdl3;
++#define GLFW_SDL3_MONITOR_STATE         _GLFWmonitorSDL3 sdl3;
++#define GLFW_SDL3_CURSOR_STATE          _GLFWcursorSDL3 sdl3;
++#define GLFW_SDL3_CONTEXT_STATE         _GLFWcontextSDL3 sdl3;
++#define GLFW_SDL3_LIBRARY_CONTEXT_STATE
++#define GLFW_SDL3_JOYSTICK_STATE        _GLFWjoystickSDL3 sdl3;
++#define GLFW_SDL3_LIBRARY_JOYSTICK_STATE
++
++// The LWJGL fork's IME callbacks (see glfw3.h)
++typedef struct _GLFWimeSDL3
++{
++    GLFWpreeditfun          preedit;
++    GLFWimestatusfun        status;
++    GLFWpreeditcandidatefun candidate;
++    int                     rect[4];
++} _GLFWimeSDL3;
++
++// SDL3-specific per-window data
++//
++typedef struct _GLFWwindowSDL3
++{
++    SDL_Window*     handle;
++    SDL_WindowID    id;
++    // Cursor position in window coordinates, as SDL last reported it
++    double          cursorX, cursorY;
++    // The fraction of relative motion not yet given to the disabled cursor
++    double          remainderX, remainderY;
++    GLFWbool        focused;
++    GLFWbool        hovered;
++    GLFWbool        maximized;
++    float           opacity;
++    // Where the window was before going fullscreen
++    int             restoreWidth, restoreHeight;
++    // The sizes last given to GLFW: SDL reports a resize as several events
++    int             width, height, fbWidth, fbHeight;
++    _GLFWimeSDL3    ime;
++    GLFWbool        imeEnabled;
++} _GLFWwindowSDL3;
++
++// SDL3-specific per-context data
++//
++typedef struct _GLFWcontextSDL3
++{
++    SDL_GLContext   handle;
++} _GLFWcontextSDL3;
++
++// SDL3-specific per-monitor data
++//
++typedef struct _GLFWmonitorSDL3
++{
++    SDL_DisplayID   id;
++} _GLFWmonitorSDL3;
++
++// SDL3-specific per-cursor data
++//
++typedef struct _GLFWcursorSDL3
++{
++    SDL_Cursor*     handle;
++} _GLFWcursorSDL3;
++
++// SDL3-specific per-joystick data
++//
++typedef struct _GLFWjoystickSDL3
++{
++    SDL_Joystick*   handle;
++    SDL_JoystickID  id;
++} _GLFWjoystickSDL3;
++
++// SDL3-specific global data
++//
++typedef struct _GLFWlibrarySDL3
++{
++    GLFWbool        initializedVideo;
++    Uint32          emptyEventType;
++    char*           clipboardString;
++    short int       keycodes[SDL_SCANCODE_COUNT];
++    short int       scancodes[GLFW_KEY_LAST + 1];
++    // Files dropped since the last SDL_EVENT_DROP_BEGIN, delivered on SDL_EVENT_DROP_COMPLETE
++    char**          dropPaths;
++    int             dropCount;
++} _GLFWlibrarySDL3;
++
++GLFWbool _glfwConnectSDL3(int platformID, _GLFWplatform* platform);
++int _glfwInitSDL3(void);
++void _glfwTerminateSDL3(void);
++
++void _glfwPollMonitorsSDL3(void);
++void _glfwFreeMonitorSDL3(_GLFWmonitor* monitor);
++void _glfwGetMonitorPosSDL3(_GLFWmonitor* monitor, int* xpos, int* ypos);
++void _glfwGetMonitorContentScaleSDL3(_GLFWmonitor* monitor, float* xscale, float* yscale);
++void _glfwGetMonitorWorkareaSDL3(_GLFWmonitor* monitor, int* xpos, int* ypos, int* width, int* height);
++GLFWvidmode* _glfwGetVideoModesSDL3(_GLFWmonitor* monitor, int* found);
++GLFWbool _glfwGetVideoModeSDL3(_GLFWmonitor* monitor, GLFWvidmode* mode);
++GLFWbool _glfwGetGammaRampSDL3(_GLFWmonitor* monitor, GLFWgammaramp* ramp);
++void _glfwSetGammaRampSDL3(_GLFWmonitor* monitor, const GLFWgammaramp* ramp);
++
++GLFWbool _glfwCreateWindowSDL3(_GLFWwindow* window, const _GLFWwndconfig* wndconfig, const _GLFWctxconfig* ctxconfig, const _GLFWfbconfig* fbconfig);
++void _glfwDestroyWindowSDL3(_GLFWwindow* window);
++void _glfwSetWindowTitleSDL3(_GLFWwindow* window, const char* title);
++void _glfwSetWindowIconSDL3(_GLFWwindow* window, int count, const GLFWimage* images);
++void _glfwSetWindowMonitorSDL3(_GLFWwindow* window, _GLFWmonitor* monitor, int xpos, int ypos, int width, int height, int refreshRate);
++void _glfwGetWindowPosSDL3(_GLFWwindow* window, int* xpos, int* ypos);
++void _glfwSetWindowPosSDL3(_GLFWwindow* window, int xpos, int ypos);
++void _glfwGetWindowSizeSDL3(_GLFWwindow* window, int* width, int* height);
++void _glfwSetWindowSizeSDL3(_GLFWwindow* window, int width, int height);
++void _glfwSetWindowSizeLimitsSDL3(_GLFWwindow* window, int minwidth, int minheight, int maxwidth, int maxheight);
++void _glfwSetWindowAspectRatioSDL3(_GLFWwindow* window, int n, int d);
++void _glfwGetFramebufferSizeSDL3(_GLFWwindow* window, int* width, int* height);
++void _glfwGetWindowFrameSizeSDL3(_GLFWwindow* window, int* left, int* top, int* right, int* bottom);
++void _glfwGetWindowContentScaleSDL3(_GLFWwindow* window, float* xscale, float* yscale);
++void _glfwIconifyWindowSDL3(_GLFWwindow* window);
++void _glfwRestoreWindowSDL3(_GLFWwindow* window);
++void _glfwMaximizeWindowSDL3(_GLFWwindow* window);
++GLFWbool _glfwWindowMaximizedSDL3(_GLFWwindow* window);
++GLFWbool _glfwWindowHoveredSDL3(_GLFWwindow* window);
++GLFWbool _glfwFramebufferTransparentSDL3(_GLFWwindow* window);
++void _glfwSetWindowResizableSDL3(_GLFWwindow* window, GLFWbool enabled);
++void _glfwSetWindowDecoratedSDL3(_GLFWwindow* window, GLFWbool enabled);
++void _glfwSetWindowFloatingSDL3(_GLFWwindow* window, GLFWbool enabled);
++void _glfwSetWindowMousePassthroughSDL3(_GLFWwindow* window, GLFWbool enabled);
++float _glfwGetWindowOpacitySDL3(_GLFWwindow* window);
++void _glfwSetWindowOpacitySDL3(_GLFWwindow* window, float opacity);
++void _glfwSetRawMouseMotionSDL3(_GLFWwindow *window, GLFWbool enabled);
++GLFWbool _glfwRawMouseMotionSupportedSDL3(void);
++void _glfwShowWindowSDL3(_GLFWwindow* window);
++void _glfwRequestWindowAttentionSDL3(_GLFWwindow* window);
++void _glfwHideWindowSDL3(_GLFWwindow* window);
++void _glfwFocusWindowSDL3(_GLFWwindow* window);
++GLFWbool _glfwWindowFocusedSDL3(_GLFWwindow* window);
++GLFWbool _glfwWindowIconifiedSDL3(_GLFWwindow* window);
++GLFWbool _glfwWindowVisibleSDL3(_GLFWwindow* window);
++void _glfwPollEventsSDL3(void);
++void _glfwWaitEventsSDL3(void);
++void _glfwWaitEventsTimeoutSDL3(double timeout);
++void _glfwPostEmptyEventSDL3(void);
++void _glfwGetCursorPosSDL3(_GLFWwindow* window, double* xpos, double* ypos);
++void _glfwSetCursorPosSDL3(_GLFWwindow* window, double xpos, double ypos);
++void _glfwSetCursorModeSDL3(_GLFWwindow* window, int mode);
++GLFWbool _glfwCreateCursorSDL3(_GLFWcursor* cursor, const GLFWimage* image, int xhot, int yhot);
++GLFWbool _glfwCreateStandardCursorSDL3(_GLFWcursor* cursor, int shape);
++void _glfwDestroyCursorSDL3(_GLFWcursor* cursor);
++void _glfwSetCursorSDL3(_GLFWwindow* window, _GLFWcursor* cursor);
++void _glfwSetClipboardStringSDL3(const char* string);
++const char* _glfwGetClipboardStringSDL3(void);
++const char* _glfwGetScancodeNameSDL3(int scancode);
++int _glfwGetKeyScancodeSDL3(int key);
++
++EGLenum _glfwGetEGLPlatformSDL3(EGLint** attribs);
++EGLNativeDisplayType _glfwGetEGLNativeDisplaySDL3(void);
++EGLNativeWindowType _glfwGetEGLNativeWindowSDL3(_GLFWwindow* window);
++
++void _glfwGetRequiredInstanceExtensionsSDL3(char** extensions);
++GLFWbool _glfwGetPhysicalDevicePresentationSupportSDL3(VkInstance instance, VkPhysicalDevice device, uint32_t queuefamily);
++VkResult _glfwCreateWindowSurfaceSDL3(VkInstance instance, _GLFWwindow* window, const VkAllocationCallbacks* allocator, VkSurfaceKHR* surface);
++// The Vulkan loader SDL provides: wink's vkGetInstanceProcAddr in ikvm-wasm (vulkan.c uses it instead of dlopen)
++PFN_vkGetInstanceProcAddr _glfwGetVulkanLoaderSDL3(void);
++
++GLFWbool _glfwCreateContextSDL3(_GLFWwindow* window, const _GLFWctxconfig* ctxconfig, const _GLFWfbconfig* fbconfig);
++
++GLFWbool _glfwInitJoysticksSDL3(void);
++void _glfwTerminateJoysticksSDL3(void);
++GLFWbool _glfwPollJoystickSDL3(_GLFWjoystick* js, int mode);
++const char* _glfwGetMappingNameSDL3(void);
++void _glfwUpdateGamepadGUIDSDL3(char* guid);
++void _glfwJoystickAddedSDL3(SDL_JoystickID id);
++void _glfwJoystickRemovedSDL3(SDL_JoystickID id);
+diff --git a/src/sdl3_window.c b/src/sdl3_window.c
+new file mode 100644
+index 00000000..30799fd5
+--- /dev/null
++++ b/src/sdl3_window.c
+@@ -0,0 +1,1004 @@
++//========================================================================
++// GLFW 3.6 SDL3 - www.glfw.org
++//------------------------------------------------------------------------
++// Copyright (c) 2026 ikvm-wasm contributors
++//
++// This software is provided 'as-is', without any express or implied
++// warranty. In no event will the authors be held liable for any damages
++// arising from the use of this software.
++//
++// Permission is granted to anyone to use this software for any purpose,
++// including commercial applications, and to alter it and redistribute it
++// freely, subject to the following restrictions:
++//
++// 1. The origin of this software must not be misrepresented; you must not
++//    claim that you wrote the original software. If you use this software
++//    in a product, an acknowledgment in the product documentation would
++//    be appreciated but is not required.
++//
++// 2. Altered source versions must be plainly marked as such, and must not
++//    be misrepresented as being the original software.
++//
++// 3. This notice may not be removed or altered from any source
++//    distribution.
++//
++//========================================================================
++
++#include "internal.h"
++
++#if defined(_GLFW_SDL3)
++
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++// SDL's Vulkan calls, with GLFW's handle types (the same ABI; see sdl3_platform.h)
++extern SDL_DECLSPEC bool SDLCALL SDL_Vulkan_LoadLibrary(const char* path);
++extern SDL_DECLSPEC SDL_FunctionPointer SDLCALL SDL_Vulkan_GetVkGetInstanceProcAddr(void);
++extern SDL_DECLSPEC char const* const* SDLCALL SDL_Vulkan_GetInstanceExtensions(Uint32* count);
++extern SDL_DECLSPEC bool SDLCALL SDL_Vulkan_CreateSurface(SDL_Window* window, VkInstance instance,
++                                                          const VkAllocationCallbacks* allocator,
++                                                          VkSurfaceKHR* surface);
++extern SDL_DECLSPEC bool SDLCALL SDL_Vulkan_GetPresentationSupport(VkInstance instance,
++                                                                   VkPhysicalDevice physicalDevice,
++                                                                   Uint32 queueFamilyIndex);
++// SDL_WaitEventTimeout with nanoseconds: in SDL, not in its public headers. A frame limiter asks for less than a ms.
++extern bool SDL_WaitEventTimeoutNS(SDL_Event* event, Sint64 timeoutNS);
++
++static _GLFWwindow* windowFromID(SDL_WindowID id)
++{
++    for (_GLFWwindow* window = _glfw.windowListHead;  window;  window = window->next)
++    {
++        if (window->sdl3.id == id)
++            return window;
++    }
++    // One window is the usual case: an event that names none belongs to it
++    if (id == 0 && _glfw.windowListHead && !_glfw.windowListHead->next)
++        return _glfw.windowListHead;
++    return NULL;
++}
++
++static int translateMods(SDL_Keymod mod)
++{
++    int mods = 0;
++    if (mod & SDL_KMOD_SHIFT)
++        mods |= GLFW_MOD_SHIFT;
++    if (mod & SDL_KMOD_CTRL)
++        mods |= GLFW_MOD_CONTROL;
++    if (mod & SDL_KMOD_ALT)
++        mods |= GLFW_MOD_ALT;
++    if (mod & SDL_KMOD_GUI)
++        mods |= GLFW_MOD_SUPER;
++    if (mod & SDL_KMOD_CAPS)
++        mods |= GLFW_MOD_CAPS_LOCK;
++    if (mod & SDL_KMOD_NUM)
++        mods |= GLFW_MOD_NUM_LOCK;
++    return mods;
++}
++
++static int translateMouseButton(Uint8 button)
++{
++    switch (button)
++    {
++        case SDL_BUTTON_LEFT:   return GLFW_MOUSE_BUTTON_LEFT;
++        case SDL_BUTTON_RIGHT:  return GLFW_MOUSE_BUTTON_RIGHT;
++        case SDL_BUTTON_MIDDLE: return GLFW_MOUSE_BUTTON_MIDDLE;
++        case SDL_BUTTON_X1:     return GLFW_MOUSE_BUTTON_4;
++        case SDL_BUTTON_X2:     return GLFW_MOUSE_BUTTON_5;
++        default:                return button - 1;
++    }
++}
++
++static uint32_t decodeUTF8(const char** s)
++{
++    const unsigned char* p = (const unsigned char*) *s;
++    uint32_t cp;
++    int extra;
++
++    if (p[0] < 0x80)        { cp = p[0];        extra = 0; }
++    else if (p[0] < 0xc0)   { *s += 1; return 0xfffd; }
++    else if (p[0] < 0xe0)   { cp = p[0] & 0x1f; extra = 1; }
++    else if (p[0] < 0xf0)   { cp = p[0] & 0x0f; extra = 2; }
++    else                    { cp = p[0] & 0x07; extra = 3; }
++
++    p++;
++    for (int i = 0;  i < extra;  i++, p++)
++    {
++        if ((*p & 0xc0) != 0x80)
++        {
++            *s = (const char*) p;
++            return 0xfffd;
++        }
++        cp = (cp << 6) | (*p & 0x3f);
++    }
++    *s = (const char*) p;
++    return cp;
++}
++
++static void updateSizes(_GLFWwindow* window)
++{
++    int width, height, fbWidth, fbHeight;
++    SDL_GetWindowSize(window->sdl3.handle, &width, &height);
++    SDL_GetWindowSizeInPixels(window->sdl3.handle, &fbWidth, &fbHeight);
++    // One callback per change: Minecraft rebuilds its render targets on every framebuffer size callback
++    if (width != window->sdl3.width || height != window->sdl3.height)
++    {
++        window->sdl3.width = width;
++        window->sdl3.height = height;
++        _glfwInputWindowSize(window, width, height);
++    }
++    if (fbWidth != window->sdl3.fbWidth || fbHeight != window->sdl3.fbHeight)
++    {
++        window->sdl3.fbWidth = fbWidth;
++        window->sdl3.fbHeight = fbHeight;
++        _glfwInputFramebufferSize(window, fbWidth, fbHeight);
++    }
++}
++
++static void processEvent(const SDL_Event* event)
++{
++    _GLFWwindow* window = NULL;
++
++    switch (event->type)
++    {
++        case SDL_EVENT_KEY_DOWN:
++        case SDL_EVENT_KEY_UP:
++        {
++            window = windowFromID(event->key.windowID);
++            if (!window)
++                return;
++            const SDL_Scancode scancode = event->key.scancode;
++            const int key = scancode < SDL_SCANCODE_COUNT ? _glfw.sdl3.keycodes[scancode] : GLFW_KEY_UNKNOWN;
++            int action;
++            if (event->type == SDL_EVENT_KEY_UP)
++                action = GLFW_RELEASE;
++            else
++                action = event->key.repeat ? GLFW_REPEAT : GLFW_PRESS;
++            _glfwInputKey(window, key, scancode, action, translateMods(event->key.mod));
++            return;
++        }
++
++        case SDL_EVENT_TEXT_INPUT:
++        {
++            window = windowFromID(event->text.windowID);
++            if (!window)
++                return;
++            const int mods = translateMods(SDL_GetModState());
++            const char* s = event->text.text;
++            while (*s)
++            {
++                const uint32_t codepoint = decodeUTF8(&s);
++                // SDL sends text only for what typed text: both callbacks fire, as for any key that types
++                _glfwInputChar(window, codepoint, mods, GLFW_TRUE);
++            }
++            return;
++        }
++
++        case SDL_EVENT_MOUSE_MOTION:
++        {
++            window = windowFromID(event->motion.windowID);
++            if (!window)
++                return;
++            window->sdl3.cursorX = event->motion.x;
++            window->sdl3.cursorY = event->motion.y;
++            if (window->cursorMode == GLFW_CURSOR_DISABLED)
++            {
++                /* Pointer lock reports fractional movement (scaled by the device pixel ratio). Give the virtual
++                 * cursor whole units and carry the fraction, so slow mouse movement still adds up instead of being
++                 * lost to rounding in the application's own (integer) mouse handling. */
++                window->sdl3.remainderX += event->motion.xrel;
++                window->sdl3.remainderY += event->motion.yrel;
++                const double dx = trunc(window->sdl3.remainderX);
++                const double dy = trunc(window->sdl3.remainderY);
++                window->sdl3.remainderX -= dx;
++                window->sdl3.remainderY -= dy;
++                if (dx != 0.0 || dy != 0.0)
++                {
++                    _glfwInputCursorPos(window,
++                                        window->virtualCursorPosX + dx,
++                                        window->virtualCursorPosY + dy);
++                }
++            }
++            else
++                _glfwInputCursorPos(window, event->motion.x, event->motion.y);
++            return;
++        }
++
++        case SDL_EVENT_MOUSE_BUTTON_DOWN:
++        case SDL_EVENT_MOUSE_BUTTON_UP:
++        {
++            window = windowFromID(event->button.windowID);
++            if (!window)
++                return;
++            _glfwInputMouseClick(window,
++                                 translateMouseButton(event->button.button),
++                                 event->button.down ? GLFW_PRESS : GLFW_RELEASE,
++                                 translateMods(SDL_GetModState()));
++            return;
++        }
++
++        case SDL_EVENT_MOUSE_WHEEL:
++        {
++            window = windowFromID(event->wheel.windowID);
++            if (!window)
++                return;
++            float x = event->wheel.x, y = event->wheel.y;
++            if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
++            {
++                x = -x;
++                y = -y;
++            }
++            _glfwInputScroll(window, x, y);
++            return;
++        }
++
++        case SDL_EVENT_WINDOW_RESIZED:
++        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
++        {
++            window = windowFromID(event->window.windowID);
++            if (window)
++                updateSizes(window);
++            return;
++        }
++
++        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
++        {
++            window = windowFromID(event->window.windowID);
++            if (window)
++            {
++                float xscale, yscale;
++                _glfwGetWindowContentScaleSDL3(window, &xscale, &yscale);
++                _glfwInputWindowContentScale(window, xscale, yscale);
++                updateSizes(window);
++            }
++            return;
++        }
++
++        case SDL_EVENT_WINDOW_FOCUS_GAINED:
++        case SDL_EVENT_WINDOW_FOCUS_LOST:
++        {
++            window = windowFromID(event->window.windowID);
++            if (!window)
++                return;
++            window->sdl3.focused = event->type == SDL_EVENT_WINDOW_FOCUS_GAINED;
++            _glfwInputWindowFocus(window, window->sdl3.focused);
++            return;
++        }
++
++        case SDL_EVENT_WINDOW_MOUSE_ENTER:
++        case SDL_EVENT_WINDOW_MOUSE_LEAVE:
++        {
++            window = windowFromID(event->window.windowID);
++            if (!window)
++                return;
++            window->sdl3.hovered = event->type == SDL_EVENT_WINDOW_MOUSE_ENTER;
++            _glfwInputCursorEnter(window, window->sdl3.hovered);
++            return;
++        }
++
++        case SDL_EVENT_WINDOW_MINIMIZED:
++        case SDL_EVENT_WINDOW_RESTORED:
++        {
++            window = windowFromID(event->window.windowID);
++            if (window)
++                _glfwInputWindowIconify(window, event->type == SDL_EVENT_WINDOW_MINIMIZED);
++            return;
++        }
++
++        case SDL_EVENT_WINDOW_EXPOSED:
++        {
++            window = windowFromID(event->window.windowID);
++            if (window)
++                _glfwInputWindowDamage(window);
++            return;
++        }
++
++        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
++        {
++            // The browser can leave fullscreen on its own (Escape): the window is a window again
++            window = windowFromID(event->window.windowID);
++            if (window && window->monitor)
++                _glfwInputWindowMonitor(window, NULL);
++            return;
++        }
++
++        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
++        {
++            window = windowFromID(event->window.windowID);
++            if (window)
++                _glfwInputWindowCloseRequest(window);
++            return;
++        }
++
++        case SDL_EVENT_QUIT:
++        case SDL_EVENT_TERMINATING:
++        {
++            for (window = _glfw.windowListHead;  window;  window = window->next)
++                _glfwInputWindowCloseRequest(window);
++            return;
++        }
++
++        case SDL_EVENT_DROP_BEGIN:
++        {
++            for (int i = 0;  i < _glfw.sdl3.dropCount;  i++)
++                _glfw_free(_glfw.sdl3.dropPaths[i]);
++            _glfw.sdl3.dropCount = 0;
++            return;
++        }
++
++        case SDL_EVENT_DROP_FILE:
++        {
++            if (!event->drop.data)
++                return;
++            _glfw.sdl3.dropPaths = _glfw_realloc(_glfw.sdl3.dropPaths,
++                                                 sizeof(char*) * (_glfw.sdl3.dropCount + 1));
++            _glfw.sdl3.dropPaths[_glfw.sdl3.dropCount++] = _glfw_strdup(event->drop.data);
++            return;
++        }
++
++        case SDL_EVENT_DROP_COMPLETE:
++        {
++            window = windowFromID(event->drop.windowID);
++            if (window && _glfw.sdl3.dropCount > 0)
++                _glfwInputDrop(window, _glfw.sdl3.dropCount, (const char**) _glfw.sdl3.dropPaths);
++            for (int i = 0;  i < _glfw.sdl3.dropCount;  i++)
++                _glfw_free(_glfw.sdl3.dropPaths[i]);
++            _glfw.sdl3.dropCount = 0;
++            return;
++        }
++
++        case SDL_EVENT_JOYSTICK_ADDED:
++            _glfwJoystickAddedSDL3(event->jdevice.which);
++            return;
++
++        case SDL_EVENT_JOYSTICK_REMOVED:
++            _glfwJoystickRemovedSDL3(event->jdevice.which);
++            return;
++
++        default:
++            return;
++    }
++}
++
++//////////////////////////////////////////////////////////////////////////
++//////                       GLFW platform API                      //////
++//////////////////////////////////////////////////////////////////////////
++
++void _glfwSetContextAttributesSDL3(const _GLFWctxconfig* ctxconfig, const _GLFWfbconfig* fbconfig);
++
++GLFWbool _glfwCreateWindowSDL3(_GLFWwindow* window,
++                               const _GLFWwndconfig* wndconfig,
++                               const _GLFWctxconfig* ctxconfig,
++                               const _GLFWfbconfig* fbconfig)
++{
++    SDL_WindowFlags flags = 0;
++
++    if (ctxconfig->client == GLFW_NO_API)
++        flags |= SDL_WINDOW_VULKAN;
++    else
++    {
++        if (ctxconfig->source == GLFW_OSMESA_CONTEXT_API)
++        {
++            _glfwInputError(GLFW_API_UNAVAILABLE, "SDL3: OSMesa contexts are not supported");
++            return GLFW_FALSE;
++        }
++        // Native and EGL both mean SDL's GL
++        flags |= SDL_WINDOW_OPENGL;
++        _glfwSetContextAttributesSDL3(ctxconfig, fbconfig);
++    }
++
++    // A browser canvas: the page usually sizes it with CSS, and then it is resizable whatever the hint says
++    if (wndconfig->resizable)
++        flags |= SDL_WINDOW_RESIZABLE;
++    if (wndconfig->scaleFramebuffer)
++        flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
++    if (!wndconfig->decorated)
++        flags |= SDL_WINDOW_BORDERLESS;
++    if (wndconfig->floating)
++        flags |= SDL_WINDOW_ALWAYS_ON_TOP;
++    if (fbconfig->transparent)
++        flags |= SDL_WINDOW_TRANSPARENT;
++    if (!wndconfig->visible)
++        flags |= SDL_WINDOW_HIDDEN;
++    if (wndconfig->maximized)
++        flags |= SDL_WINDOW_MAXIMIZED;
++
++    window->sdl3.handle = SDL_CreateWindow(window->title ? window->title : "", wndconfig->width, wndconfig->height, flags);
++    if (!window->sdl3.handle)
++    {
++        _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to create the window: %s", SDL_GetError());
++        return GLFW_FALSE;
++    }
++    window->sdl3.id = SDL_GetWindowID(window->sdl3.handle);
++    window->sdl3.opacity = 1.f;
++    SDL_GetWindowSize(window->sdl3.handle, &window->sdl3.width, &window->sdl3.height);
++    SDL_GetWindowSizeInPixels(window->sdl3.handle, &window->sdl3.fbWidth, &window->sdl3.fbHeight);
++    window->sdl3.focused = (SDL_GetWindowFlags(window->sdl3.handle) & SDL_WINDOW_INPUT_FOCUS) != 0;
++
++    // Text input stays on: SDL types text only while it is, and GLFW's char callbacks expect it always
++    SDL_StartTextInput(window->sdl3.handle);
++
++    if (ctxconfig->client != GLFW_NO_API)
++    {
++        if (!_glfwCreateContextSDL3(window, ctxconfig, fbconfig))
++            return GLFW_FALSE;
++        if (!_glfwRefreshContextAttribs(window, ctxconfig))
++            return GLFW_FALSE;
++    }
++
++    if (window->monitor)
++        _glfwSetWindowMonitorSDL3(window, window->monitor, 0, 0, wndconfig->width, wndconfig->height, GLFW_DONT_CARE);
++
++    return GLFW_TRUE;
++}
++
++void _glfwDestroyWindowSDL3(_GLFWwindow* window)
++{
++    if (window->context.destroy)
++        window->context.destroy(window);
++    if (window->sdl3.handle)
++    {
++        SDL_StopTextInput(window->sdl3.handle);
++        SDL_DestroyWindow(window->sdl3.handle);
++        window->sdl3.handle = NULL;
++    }
++}
++
++void _glfwSetWindowTitleSDL3(_GLFWwindow* window, const char* title)
++{
++    SDL_SetWindowTitle(window->sdl3.handle, title);
++}
++
++void _glfwSetWindowIconSDL3(_GLFWwindow* window, int count, const GLFWimage* images)
++{
++    if (count == 0)
++    {
++        SDL_SetWindowIcon(window->sdl3.handle, NULL);
++        return;
++    }
++
++    // The largest image; a browser scales its favicon itself
++    const GLFWimage* best = images;
++    for (int i = 1;  i < count;  i++)
++    {
++        if (images[i].width * images[i].height > best->width * best->height)
++            best = images + i;
++    }
++    SDL_Surface* surface = SDL_CreateSurfaceFrom(best->width, best->height, SDL_PIXELFORMAT_RGBA32,
++                                                 best->pixels, best->width * 4);
++    if (!surface)
++        return;
++    SDL_SetWindowIcon(window->sdl3.handle, surface);
++    SDL_DestroySurface(surface);
++}
++
++void _glfwSetWindowMonitorSDL3(_GLFWwindow* window,
++                               _GLFWmonitor* monitor,
++                               int xpos, int ypos,
++                               int width, int height,
++                               int refreshRate)
++{
++    if (monitor)
++    {
++        if (!window->monitor)
++            SDL_GetWindowSize(window->sdl3.handle, &window->sdl3.restoreWidth, &window->sdl3.restoreHeight);
++        // Borderless fullscreen on the page's screen: a browser has no exclusive modes
++        SDL_SetWindowFullscreenMode(window->sdl3.handle, NULL);
++        if (!SDL_SetWindowFullscreen(window->sdl3.handle, true))
++            _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to enter fullscreen: %s", SDL_GetError());
++    }
++    else
++    {
++        if (window->monitor)
++            SDL_SetWindowFullscreen(window->sdl3.handle, false);
++        if (width > 0 && height > 0)
++            SDL_SetWindowSize(window->sdl3.handle, width, height);
++    }
++    _glfwInputWindowMonitor(window, monitor);
++}
++
++void _glfwGetWindowPosSDL3(_GLFWwindow* window, int* xpos, int* ypos)
++{
++    SDL_GetWindowPosition(window->sdl3.handle, xpos, ypos);
++}
++
++void _glfwSetWindowPosSDL3(_GLFWwindow* window, int xpos, int ypos)
++{
++    SDL_SetWindowPosition(window->sdl3.handle, xpos, ypos);
++}
++
++void _glfwGetWindowSizeSDL3(_GLFWwindow* window, int* width, int* height)
++{
++    SDL_GetWindowSize(window->sdl3.handle, width, height);
++}
++
++void _glfwSetWindowSizeSDL3(_GLFWwindow* window, int width, int height)
++{
++    SDL_SetWindowSize(window->sdl3.handle, width, height);
++}
++
++void _glfwSetWindowSizeLimitsSDL3(_GLFWwindow* window,
++                                  int minwidth, int minheight,
++                                  int maxwidth, int maxheight)
++{
++    SDL_SetWindowMinimumSize(window->sdl3.handle,
++                             minwidth == GLFW_DONT_CARE ? 0 : minwidth,
++                             minheight == GLFW_DONT_CARE ? 0 : minheight);
++    SDL_SetWindowMaximumSize(window->sdl3.handle,
++                             maxwidth == GLFW_DONT_CARE ? 0 : maxwidth,
++                             maxheight == GLFW_DONT_CARE ? 0 : maxheight);
++}
++
++void _glfwSetWindowAspectRatioSDL3(_GLFWwindow* window, int n, int d)
++{
++    if (n == GLFW_DONT_CARE || d == GLFW_DONT_CARE)
++        SDL_SetWindowAspectRatio(window->sdl3.handle, 0.f, 0.f);
++    else
++        SDL_SetWindowAspectRatio(window->sdl3.handle, (float) n / d, (float) n / d);
++}
++
++void _glfwGetFramebufferSizeSDL3(_GLFWwindow* window, int* width, int* height)
++{
++    SDL_GetWindowSizeInPixels(window->sdl3.handle, width, height);
++}
++
++void _glfwGetWindowFrameSizeSDL3(_GLFWwindow* window,
++                                 int* left, int* top,
++                                 int* right, int* bottom)
++{
++    int t = 0, l = 0, b = 0, r = 0;
++    SDL_GetWindowBordersSize(window->sdl3.handle, &t, &l, &b, &r);
++    if (left)
++        *left = l;
++    if (top)
++        *top = t;
++    if (right)
++        *right = r;
++    if (bottom)
++        *bottom = b;
++}
++
++void _glfwGetWindowContentScaleSDL3(_GLFWwindow* window, float* xscale, float* yscale)
++{
++    // Pixels per window unit (devicePixelRatio in a browser), whether or not the framebuffer is scaled with it
++    float scale = SDL_GetWindowDisplayScale(window->sdl3.handle);
++    if (scale <= 0.f)
++        scale = 1.f;
++    if (xscale)
++        *xscale = scale;
++    if (yscale)
++        *yscale = scale;
++}
++
++void _glfwIconifyWindowSDL3(_GLFWwindow* window)
++{
++    SDL_MinimizeWindow(window->sdl3.handle);
++}
++
++void _glfwRestoreWindowSDL3(_GLFWwindow* window)
++{
++    if (window->monitor)
++        return;
++    SDL_RestoreWindow(window->sdl3.handle);
++    window->sdl3.maximized = GLFW_FALSE;
++}
++
++void _glfwMaximizeWindowSDL3(_GLFWwindow* window)
++{
++    SDL_MaximizeWindow(window->sdl3.handle);
++    window->sdl3.maximized = GLFW_TRUE;
++}
++
++GLFWbool _glfwWindowMaximizedSDL3(_GLFWwindow* window)
++{
++    return (SDL_GetWindowFlags(window->sdl3.handle) & SDL_WINDOW_MAXIMIZED) || window->sdl3.maximized;
++}
++
++GLFWbool _glfwWindowHoveredSDL3(_GLFWwindow* window)
++{
++    return window->sdl3.hovered;
++}
++
++GLFWbool _glfwFramebufferTransparentSDL3(_GLFWwindow* window)
++{
++    return (SDL_GetWindowFlags(window->sdl3.handle) & SDL_WINDOW_TRANSPARENT) != 0;
++}
++
++void _glfwSetWindowResizableSDL3(_GLFWwindow* window, GLFWbool enabled)
++{
++    SDL_SetWindowResizable(window->sdl3.handle, enabled);
++}
++
++void _glfwSetWindowDecoratedSDL3(_GLFWwindow* window, GLFWbool enabled)
++{
++    SDL_SetWindowBordered(window->sdl3.handle, enabled);
++}
++
++void _glfwSetWindowFloatingSDL3(_GLFWwindow* window, GLFWbool enabled)
++{
++    SDL_SetWindowAlwaysOnTop(window->sdl3.handle, enabled);
++}
++
++void _glfwSetWindowMousePassthroughSDL3(_GLFWwindow* window, GLFWbool enabled)
++{
++}
++
++float _glfwGetWindowOpacitySDL3(_GLFWwindow* window)
++{
++    return window->sdl3.opacity;
++}
++
++void _glfwSetWindowOpacitySDL3(_GLFWwindow* window, float opacity)
++{
++    window->sdl3.opacity = opacity;
++    SDL_SetWindowOpacity(window->sdl3.handle, opacity);
++}
++
++void _glfwSetRawMouseMotionSDL3(_GLFWwindow *window, GLFWbool enabled)
++{
++    // Pointer lock's movement is all there is; nothing to switch
++}
++
++GLFWbool _glfwRawMouseMotionSupportedSDL3(void)
++{
++    return GLFW_TRUE;
++}
++
++void _glfwShowWindowSDL3(_GLFWwindow* window)
++{
++    SDL_ShowWindow(window->sdl3.handle);
++}
++
++void _glfwRequestWindowAttentionSDL3(_GLFWwindow* window)
++{
++    SDL_FlashWindow(window->sdl3.handle, SDL_FLASH_BRIEFLY);
++}
++
++void _glfwHideWindowSDL3(_GLFWwindow* window)
++{
++    SDL_HideWindow(window->sdl3.handle);
++}
++
++void _glfwFocusWindowSDL3(_GLFWwindow* window)
++{
++    SDL_RaiseWindow(window->sdl3.handle);
++}
++
++GLFWbool _glfwWindowFocusedSDL3(_GLFWwindow* window)
++{
++    return window->sdl3.focused;
++}
++
++GLFWbool _glfwWindowIconifiedSDL3(_GLFWwindow* window)
++{
++    return (SDL_GetWindowFlags(window->sdl3.handle) & SDL_WINDOW_MINIMIZED) != 0;
++}
++
++GLFWbool _glfwWindowVisibleSDL3(_GLFWwindow* window)
++{
++    return (SDL_GetWindowFlags(window->sdl3.handle) & SDL_WINDOW_HIDDEN) == 0;
++}
++
++void _glfwPollEventsSDL3(void)
++{
++    SDL_Event event;
++    while (SDL_PollEvent(&event))
++        processEvent(&event);
++}
++
++void _glfwWaitEventsSDL3(void)
++{
++    SDL_Event event;
++    if (SDL_WaitEvent(&event))
++    {
++        processEvent(&event);
++        _glfwPollEventsSDL3();
++    }
++}
++
++void _glfwWaitEventsTimeoutSDL3(double timeout)
++{
++    SDL_Event event;
++    const Sint64 ns = timeout <= 0.0 ? 0 : (Sint64) (timeout * 1e9);
++    if (SDL_WaitEventTimeoutNS(&event, ns))
++    {
++        processEvent(&event);
++        _glfwPollEventsSDL3();
++    }
++}
++
++void _glfwPostEmptyEventSDL3(void)
++{
++    SDL_Event event;
++    SDL_zero(event);
++    event.type = _glfw.sdl3.emptyEventType;
++    SDL_PushEvent(&event);
++}
++
++void _glfwGetCursorPosSDL3(_GLFWwindow* window, double* xpos, double* ypos)
++{
++    if (xpos)
++        *xpos = window->sdl3.cursorX;
++    if (ypos)
++        *ypos = window->sdl3.cursorY;
++}
++
++void _glfwSetCursorPosSDL3(_GLFWwindow* window, double xpos, double ypos)
++{
++    // A page can't move the pointer; report it where the application put it
++    window->sdl3.cursorX = xpos;
++    window->sdl3.cursorY = ypos;
++    SDL_WarpMouseInWindow(window->sdl3.handle, (float) xpos, (float) ypos);
++}
++
++void _glfwSetCursorModeSDL3(_GLFWwindow* window, int mode)
++{
++    if (mode == GLFW_CURSOR_DISABLED)
++    {
++        window->sdl3.remainderX = 0.0;
++        window->sdl3.remainderY = 0.0;
++        if (!SDL_SetWindowRelativeMouseMode(window->sdl3.handle, true))
++            _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to lock the cursor: %s", SDL_GetError());
++        return;
++    }
++
++    SDL_SetWindowRelativeMouseMode(window->sdl3.handle, false);
++    SDL_SetWindowMouseGrab(window->sdl3.handle, mode == GLFW_CURSOR_CAPTURED);
++    if (mode == GLFW_CURSOR_HIDDEN)
++        SDL_HideCursor();
++    else
++    {
++        SDL_ShowCursor();
++        _glfwSetCursorSDL3(window, window->cursor);
++    }
++}
++
++GLFWbool _glfwCreateCursorSDL3(_GLFWcursor* cursor, const GLFWimage* image, int xhot, int yhot)
++{
++    SDL_Surface* surface = SDL_CreateSurfaceFrom(image->width, image->height, SDL_PIXELFORMAT_RGBA32,
++                                                 image->pixels, image->width * 4);
++    if (!surface)
++    {
++        _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to create the cursor image: %s", SDL_GetError());
++        return GLFW_FALSE;
++    }
++    cursor->sdl3.handle = SDL_CreateColorCursor(surface, xhot, yhot);
++    SDL_DestroySurface(surface);
++    if (!cursor->sdl3.handle)
++    {
++        _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to create the cursor: %s", SDL_GetError());
++        return GLFW_FALSE;
++    }
++    return GLFW_TRUE;
++}
++
++GLFWbool _glfwCreateStandardCursorSDL3(_GLFWcursor* cursor, int shape)
++{
++    SDL_SystemCursor id;
++    switch (shape)
++    {
++        case GLFW_ARROW_CURSOR:         id = SDL_SYSTEM_CURSOR_DEFAULT; break;
++        case GLFW_IBEAM_CURSOR:         id = SDL_SYSTEM_CURSOR_TEXT; break;
++        case GLFW_CROSSHAIR_CURSOR:     id = SDL_SYSTEM_CURSOR_CROSSHAIR; break;
++        case GLFW_POINTING_HAND_CURSOR: id = SDL_SYSTEM_CURSOR_POINTER; break;
++        case GLFW_RESIZE_EW_CURSOR:     id = SDL_SYSTEM_CURSOR_EW_RESIZE; break;
++        case GLFW_RESIZE_NS_CURSOR:     id = SDL_SYSTEM_CURSOR_NS_RESIZE; break;
++        case GLFW_RESIZE_NWSE_CURSOR:   id = SDL_SYSTEM_CURSOR_NWSE_RESIZE; break;
++        case GLFW_RESIZE_NESW_CURSOR:   id = SDL_SYSTEM_CURSOR_NESW_RESIZE; break;
++        case GLFW_RESIZE_ALL_CURSOR:    id = SDL_SYSTEM_CURSOR_MOVE; break;
++        case GLFW_NOT_ALLOWED_CURSOR:   id = SDL_SYSTEM_CURSOR_NOT_ALLOWED; break;
++        default:
++            _glfwInputError(GLFW_CURSOR_UNAVAILABLE, "SDL3: Standard cursor shape unavailable");
++            return GLFW_FALSE;
++    }
++    cursor->sdl3.handle = SDL_CreateSystemCursor(id);
++    if (!cursor->sdl3.handle)
++    {
++        _glfwInputError(GLFW_CURSOR_UNAVAILABLE, "SDL3: Failed to create the standard cursor: %s", SDL_GetError());
++        return GLFW_FALSE;
++    }
++    return GLFW_TRUE;
++}
++
++void _glfwDestroyCursorSDL3(_GLFWcursor* cursor)
++{
++    if (cursor->sdl3.handle)
++    {
++        SDL_DestroyCursor(cursor->sdl3.handle);
++        cursor->sdl3.handle = NULL;
++    }
++}
++
++void _glfwSetCursorSDL3(_GLFWwindow* window, _GLFWcursor* cursor)
++{
++    if (window->cursorMode != GLFW_CURSOR_NORMAL && window->cursorMode != GLFW_CURSOR_CAPTURED)
++        return;
++    SDL_SetCursor(cursor && cursor->sdl3.handle ? cursor->sdl3.handle : SDL_GetDefaultCursor());
++}
++
++void _glfwSetClipboardStringSDL3(const char* string)
++{
++    SDL_SetClipboardText(string);
++}
++
++const char* _glfwGetClipboardStringSDL3(void)
++{
++    char* text = SDL_GetClipboardText();
++    _glfw_free(_glfw.sdl3.clipboardString);
++    _glfw.sdl3.clipboardString = _glfw_strdup(text ? text : "");
++    SDL_free(text);
++    return _glfw.sdl3.clipboardString;
++}
++
++const char* _glfwGetScancodeNameSDL3(int scancode)
++{
++    if (scancode < 0 || scancode >= SDL_SCANCODE_COUNT)
++    {
++        _glfwInputError(GLFW_INVALID_VALUE, "Invalid scancode %i", scancode);
++        return NULL;
++    }
++
++    // The unshifted legend of a US keyboard for printable keys, and nothing for the rest, like the GLFW port before
++    // this (a page learns nothing about the layout until a key is pressed)
++    static const char* const names[] =
++    {
++        [SDL_SCANCODE_GRAVE] = "`", [SDL_SCANCODE_MINUS] = "-", [SDL_SCANCODE_EQUALS] = "=",
++        [SDL_SCANCODE_LEFTBRACKET] = "[", [SDL_SCANCODE_RIGHTBRACKET] = "]", [SDL_SCANCODE_BACKSLASH] = "\\",
++        [SDL_SCANCODE_NONUSHASH] = "\\", [SDL_SCANCODE_SEMICOLON] = ";", [SDL_SCANCODE_APOSTROPHE] = "'",
++        [SDL_SCANCODE_COMMA] = ",", [SDL_SCANCODE_PERIOD] = ".", [SDL_SCANCODE_SLASH] = "/",
++        [SDL_SCANCODE_NONUSBACKSLASH] = "<",
++        [SDL_SCANCODE_KP_DIVIDE] = "/", [SDL_SCANCODE_KP_MULTIPLY] = "*", [SDL_SCANCODE_KP_MINUS] = "-",
++        [SDL_SCANCODE_KP_PLUS] = "+", [SDL_SCANCODE_KP_PERIOD] = ".", [SDL_SCANCODE_KP_EQUALS] = "=",
++        [SDL_SCANCODE_KP_0] = "0", [SDL_SCANCODE_KP_1] = "1", [SDL_SCANCODE_KP_2] = "2", [SDL_SCANCODE_KP_3] = "3",
++        [SDL_SCANCODE_KP_4] = "4", [SDL_SCANCODE_KP_5] = "5", [SDL_SCANCODE_KP_6] = "6", [SDL_SCANCODE_KP_7] = "7",
++        [SDL_SCANCODE_KP_8] = "8", [SDL_SCANCODE_KP_9] = "9",
++        [SDL_SCANCODE_0] = "0", [SDL_SCANCODE_1] = "1", [SDL_SCANCODE_2] = "2", [SDL_SCANCODE_3] = "3",
++        [SDL_SCANCODE_4] = "4", [SDL_SCANCODE_5] = "5", [SDL_SCANCODE_6] = "6", [SDL_SCANCODE_7] = "7",
++        [SDL_SCANCODE_8] = "8", [SDL_SCANCODE_9] = "9",
++        [SDL_SCANCODE_A] = "a", [SDL_SCANCODE_B] = "b", [SDL_SCANCODE_C] = "c", [SDL_SCANCODE_D] = "d",
++        [SDL_SCANCODE_E] = "e", [SDL_SCANCODE_F] = "f", [SDL_SCANCODE_G] = "g", [SDL_SCANCODE_H] = "h",
++        [SDL_SCANCODE_I] = "i", [SDL_SCANCODE_J] = "j", [SDL_SCANCODE_K] = "k", [SDL_SCANCODE_L] = "l",
++        [SDL_SCANCODE_M] = "m", [SDL_SCANCODE_N] = "n", [SDL_SCANCODE_O] = "o", [SDL_SCANCODE_P] = "p",
++        [SDL_SCANCODE_Q] = "q", [SDL_SCANCODE_R] = "r", [SDL_SCANCODE_S] = "s", [SDL_SCANCODE_T] = "t",
++        [SDL_SCANCODE_U] = "u", [SDL_SCANCODE_V] = "v", [SDL_SCANCODE_W] = "w", [SDL_SCANCODE_X] = "x",
++        [SDL_SCANCODE_Y] = "y", [SDL_SCANCODE_Z] = "z",
++    };
++    if ((size_t) scancode < sizeof(names) / sizeof(names[0]))
++        return names[scancode];
++    return NULL;
++}
++
++int _glfwGetKeyScancodeSDL3(int key)
++{
++    return _glfw.sdl3.scancodes[key];
++}
++
++EGLenum _glfwGetEGLPlatformSDL3(EGLint** attribs)
++{
++    return 0;
++}
++
++EGLNativeDisplayType _glfwGetEGLNativeDisplaySDL3(void)
++{
++    return 0;
++}
++
++EGLNativeWindowType _glfwGetEGLNativeWindowSDL3(_GLFWwindow* window)
++{
++    return 0;
++}
++
++PFN_vkGetInstanceProcAddr _glfwGetVulkanLoaderSDL3(void)
++{
++    if (!SDL_Vulkan_LoadLibrary(NULL))
++        return NULL;
++    return (PFN_vkGetInstanceProcAddr) SDL_Vulkan_GetVkGetInstanceProcAddr();
++}
++
++void _glfwGetRequiredInstanceExtensionsSDL3(char** extensions)
++{
++    Uint32 count = 0;
++    char const* const* names = SDL_Vulkan_GetInstanceExtensions(&count);
++    extensions[0] = NULL;
++    extensions[1] = NULL;
++    if (!names)
++        return;
++    for (Uint32 i = 0;  i < count && i < 2;  i++)
++        extensions[i] = (char*) names[i];
++}
++
++GLFWbool _glfwGetPhysicalDevicePresentationSupportSDL3(VkInstance instance,
++                                                       VkPhysicalDevice device,
++                                                       uint32_t queuefamily)
++{
++    return SDL_Vulkan_GetPresentationSupport(instance, device, queuefamily);
++}
++
++VkResult _glfwCreateWindowSurfaceSDL3(VkInstance instance,
++                                      _GLFWwindow* window,
++                                      const VkAllocationCallbacks* allocator,
++                                      VkSurfaceKHR* surface)
++{
++    if (!SDL_Vulkan_CreateSurface(window->sdl3.handle, instance, allocator, surface))
++    {
++        _glfwInputError(GLFW_PLATFORM_ERROR, "SDL3: Failed to create the Vulkan surface: %s", SDL_GetError());
++        return VK_ERROR_EXTENSION_NOT_PRESENT;
++    }
++    return VK_SUCCESS;
++}
++
++//////////////////////////////////////////////////////////////////////////
++//////                     LWJGL's GLFW IME API                     //////
++//////////////////////////////////////////////////////////////////////////
++
++// LWJGL's GLFW fork adds an input method API, which Minecraft 26.2 uses. A browser's text input already composes
++// in the page, so there is never preedit text to report; the cursor rectangle tells SDL where candidates would go.
++
++GLFWAPI void glfwGetPreeditCursorRectangle(GLFWwindow* handle, int* x, int* y, int* w, int* h)
++{
++    _GLFWwindow* window = (_GLFWwindow*) handle;
++    _GLFW_REQUIRE_INIT();
++    if (x)
++        *x = window->sdl3.ime.rect[0];
++    if (y)
++        *y = window->sdl3.ime.rect[1];
++    if (w)
++        *w = window->sdl3.ime.rect[2];
++    if (h)
++        *h = window->sdl3.ime.rect[3];
++}
++
++GLFWAPI void glfwSetPreeditCursorRectangle(GLFWwindow* handle, int x, int y, int w, int h)
++{
++    _GLFWwindow* window = (_GLFWwindow*) handle;
++    _GLFW_REQUIRE_INIT();
++    window->sdl3.ime.rect[0] = x;
++    window->sdl3.ime.rect[1] = y;
++    window->sdl3.ime.rect[2] = w;
++    window->sdl3.ime.rect[3] = h;
++    const SDL_Rect rect = { x, y, w, h };
++    SDL_SetTextInputArea(window->sdl3.handle, &rect, 0);
++}
++
++GLFWAPI void glfwResetPreeditText(GLFWwindow* handle)
++{
++    _GLFW_REQUIRE_INIT();
++}
++
++GLFWAPI unsigned int* glfwGetPreeditCandidate(GLFWwindow* handle, int index, int* textCount)
++{
++    _GLFW_REQUIRE_INIT_OR_RETURN(NULL);
++    if (textCount)
++        *textCount = 0;
++    return NULL;
++}
++
++GLFWAPI GLFWpreeditfun glfwSetPreeditCallback(GLFWwindow* handle, GLFWpreeditfun cbfun)
++{
++    _GLFWwindow* window = (_GLFWwindow*) handle;
++    _GLFW_REQUIRE_INIT_OR_RETURN(NULL);
++    GLFWpreeditfun previous = window->sdl3.ime.preedit;
++    window->sdl3.ime.preedit = cbfun;
++    return previous;
++}
++
++GLFWAPI GLFWimestatusfun glfwSetIMEStatusCallback(GLFWwindow* handle, GLFWimestatusfun cbfun)
++{
++    _GLFWwindow* window = (_GLFWwindow*) handle;
++    _GLFW_REQUIRE_INIT_OR_RETURN(NULL);
++    GLFWimestatusfun previous = window->sdl3.ime.status;
++    window->sdl3.ime.status = cbfun;
++    return previous;
++}
++
++GLFWAPI GLFWpreeditcandidatefun glfwSetPreeditCandidateCallback(GLFWwindow* handle, GLFWpreeditcandidatefun cbfun)
++{
++    _GLFWwindow* window = (_GLFWwindow*) handle;
++    _GLFW_REQUIRE_INIT_OR_RETURN(NULL);
++    GLFWpreeditcandidatefun previous = window->sdl3.ime.candidate;
++    window->sdl3.ime.candidate = cbfun;
++    return previous;
++}
++
++#endif // _GLFW_SDL3
++
