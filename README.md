@@ -1,18 +1,14 @@
 # ikvm-wasm-build
 
-Build pipeline for producing IKVM runtime artifacts without consuming the published `IKVM` package in downstream apps.
+Builds Java 25 + WASM + performance fork of IKVM ([r58playz/ikvm branch wasm](https://github.com/r58playz/ikvm/tree/wasm)) as well as native libraries for Minecraft on .NET on WASM.
 
-Everything is driven directly from the GitHub Action script at:
+## native libraries
+Most have MT and ST variants.
 
-- `.github/workflows/ikvm-wasm-build.yml`
-
-The workflow script builds:
-
-1. Managed IKVM outputs from the fork (`tools/ikvm/ikvm`): the runtime, ikvmc, and JDK 25's class library, which the
-   JDK's own make builds (it needs a JDK 25 to boot from).
-2. The WASM native libraries (IKVM's `libjvm` and `libikvm`, and the JDK's) via Emscripten.
-3. The desktop `libikvm.so` of the build runtime (linux-x64), for hosts that run the same managed stack on the
-   desktop with the bundle's `image/` as their java.home.
-
-All of it goes into one release zip, `ikvm-wasm-bundle.zip` (`tools/ikvm/build-ikvm-local.sh` builds it locally). The last
-commit that builds the JDK 8 class library is tagged `jdk8-last`.
+- [mesa-wink](https://github.com/MercuryWorkshop/mesa-wink): Mesa OpenGL 4.6 + Vulkan ~1.3 on WebGPU
+- [SDL3](https://github.com/libsdl-org/SDL3): patched version that points Vulkan and OpenGL to mesa-wink
+- [GLFW](https://github.com/glfw/glfw): patched version that has a backend pointing to SDL3
+- [LWJGL 3](https://github.com/LWJGL/lwjgl3): patched for IKVM/wasm
+    - `libshaderc`: shaderc + glslang + SPIRV-Tools for LWJGL `util.shaderc`
+    - `libspirv-cross`: SPIRV-Cross for LWJGL `util.spvc`
+- [libffi](https://github.com/libffi/libffi): patched with pregenerated MT closure support

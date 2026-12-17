@@ -14,11 +14,14 @@ IKVM_VERSION="${IKVM_VERSION:-8.14.0}"
 # Must satisfy the checkout's global.json sdk pin (10.0.x on the fork's base).
 DOTNET_CHANNEL="${DOTNET_CHANNEL:-10.0}"
 NATIVE_SDK_VERSION="${NATIVE_SDK_VERSION:-20251124.1}"
-# The natives compile with FNA-WASM-Build's frozen emsdk (its release's emsdk.zip): .NET's emsdk with that repo's
-# patches, the one the app links with. Stock emsdk lacks what the patches add, e.g. <sys/eventfd.h> (emsdk.12.patch:
-# WasmFS sockets, epoll and eventfd), which libnio includes. A release tag, or "latest".
+# The natives compile with FNA-WASM-Build's frozen emsdk (its release's emsdk.zip, or emsdk-<rid>.zip): .NET's emsdk
+# with that repo's patches, the one the app links with. Stock emsdk lacks what the patches add, e.g. <sys/eventfd.h>
+# (emsdk.12.patch: WasmFS sockets, epoll and eventfd), which libnio includes. A release tag, or "latest".
 FNA_WASM_RELEASE="${FNA_WASM_RELEASE:-latest}"
 FNA_WASM_REPO_URL="https://github.com/r58Playz/FNA-WASM-Build"
+# The release asset with the emsdk. Unset, the machine's own: emsdk.zip (x86-64) on linux-x64; on linux-arm64
+# emsdk-linux-arm64.zip, or emsdk.zip under an x86-64 emulator when the release has no arm64 one.
+FNA_WASM_EMSDK_ASSET="${FNA_WASM_EMSDK_ASSET:-}"
 # An existing frozen emsdk to use instead (e.g. an app's unpacked emsdk.zip); it is not downloaded or replaced.
 USER_EMSDK_DIR="${EMSDK_DIR:-}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -26,7 +29,22 @@ WORKSPACE="$SCRIPT_DIR"
 # Where the fork gets cloned. Override to build from an existing checkout.
 IKVM_DIR="${IKVM_DIR:-$WORKSPACE/ikvm}"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-BUILD_RUNTIME="${BUILD_RUNTIME:-linux-x64}"
+# The machine's own runtime identifier. ikvmc and ikvmstub run during the build, so the build publishes them for it
+# whatever BUILD_RUNTIME is.
+case "$(uname -m)" in
+    x86_64|amd64) HOST_RUNTIME=linux-x64 ;;
+    aarch64|arm64) HOST_RUNTIME=linux-arm64 ;;
+    *) HOST_RUNTIME="" ;;
+esac
+HOST_RUNTIME="${IKVM_HOST_RUNTIME:-$HOST_RUNTIME}"
+if [ -z "$HOST_RUNTIME" ]; then
+    echo "ERROR: no runtime identifier for this machine ($(uname -m)); set IKVM_HOST_RUNTIME" >&2
+    exit 1
+fi
+# The runtime the image, the desktop libikvm and the native SDK are for: the machine's own unless set. The fork builds
+# the image's natives (libjvm, libiava, ...) for linux-x64 and linux-arm64 (src/IKVM.Image/IKVM.Image.runtime.targets);
+# another runtime than the machine's cross compiles with the native SDK's sysroot.
+BUILD_RUNTIME="${BUILD_RUNTIME:-$HOST_RUNTIME}"
 ENABLED_RUNTIMES="${ENABLED_RUNTIMES:-$BUILD_RUNTIME}"
 ENABLED_IMAGE_RUNTIMES="${ENABLED_IMAGE_RUNTIMES:-$BUILD_RUNTIME}"
 ENABLED_IMAGE_BIN_RUNTIMES="${ENABLED_IMAGE_BIN_RUNTIMES:-$BUILD_RUNTIME}"
@@ -78,12 +96,12 @@ require_cmd() {
     fi
 }
 
-# The tools are ikvmc's publish, which the class library's build makes. The TFM it is published under tracks whatever
-# upstream currently builds it for (net8.0 up to 8.14.0, net10.0 since) and is independent of the net8.0 JRE image, so
-# discover it rather than pinning it. Highest version wins.
+# The tools are ikvmc's publish, which the class library's build makes, for HOST_RUNTIME. The TFM it is published
+# under tracks whatever upstream currently builds it for (net8.0 up to 8.14.0, net10.0 since) and is independent of the
+# net8.0 JRE image, so discover it rather than pinning it. Highest version wins.
 find_tools_dist_dir() {
     local d newest="" a b
-    for d in "$IKVM_ARTIFACTS_DIR"/bin/ikvmc/Release/*/"$BUILD_RUNTIME"/publish; do
+    for d in "$IKVM_ARTIFACTS_DIR"/bin/ikvmc/Release/*/"$HOST_RUNTIME"/publish; do
         [ -d "$d" ] || continue
         if [ -z "$newest" ]; then
             newest="$d"
@@ -311,7 +329,7 @@ NATIVE_SDK_DIR="$IKVM_DIR/ext/ikvm-native-sdk"
 mkdir -p "$NATIVE_SDK_DIR"
 
 collect_native_sdk_assets "$ENABLED_RUNTIMES"
-log "Native SDK runtime filters: $ENABLED_RUNTIMES"
+log "Host runtime: $HOST_RUNTIME; native SDK runtime filters: $ENABLED_RUNTIMES"
 
 RELEASE_BASE="https://github.com/ikvmnet/ikvm-native-sdk/releases/download/${NATIVE_SDK_VERSION}"
 downloaded_any=false
@@ -429,7 +447,7 @@ cp "$IKVM_ARTIFACTS_DIR/bin/libikvm/Release/$BUILD_RUNTIME/libikvm.so" "$OUT_BAS
 
 IKVM_TOOLS_DIST_DIR="${IKVM_TOOLS_DIST_DIR:-$(find_tools_dist_dir)}"
 if [ -z "$IKVM_TOOLS_DIST_DIR" ] || [ ! -d "$IKVM_TOOLS_DIST_DIR" ]; then
-    echo "ERROR: no IKVM tools found for $BUILD_RUNTIME" >&2
+    echo "ERROR: no IKVM tools found for $HOST_RUNTIME" >&2
     echo "       present: $(ls -d "$IKVM_ARTIFACTS_DIR"/bin/ikvmc/Release/*/ 2>/dev/null | tr '\n' ' ')" >&2
     echo "       (override with IKVM_TOOLS_DIST_DIR=<path>)" >&2
     exit 1
@@ -474,18 +492,46 @@ else
             echo "ERROR: could not resolve the latest $FNA_WASM_REPO_URL release" >&2
             exit 1
         fi
-        marker="$EMSDK_DIR/.fna-wasm-release"
-        if [ -f "$marker" ] && [ "$(cat "$marker")" = "$release" ]; then
-            log "FNA-WASM-Build $release emsdk already present."
+        if [ -n "$FNA_WASM_EMSDK_ASSET" ]; then
+            emsdk_assets=("$FNA_WASM_EMSDK_ASSET")
+        elif [ "$HOST_RUNTIME" = "linux-x64" ]; then
+            emsdk_assets=(emsdk.zip)
         else
-            log "Downloading FNA-WASM-Build $release emsdk.zip ..."
-            emsdk_tmp="$(mktemp -d "$WORKSPACE/.emsdk-download.XXXXXX")"
-            curl -fsSL --retry 3 -o "$emsdk_tmp/emsdk.zip" "$FNA_WASM_REPO_URL/releases/download/$release/emsdk.zip"
-            unzip -q "$emsdk_tmp/emsdk.zip" -d "$emsdk_tmp"
-            rm -rf "$EMSDK_DIR"
-            mv "$emsdk_tmp/emsdk" "$EMSDK_DIR"
-            rm -rf "$emsdk_tmp"
-            printf '%s\n' "$release" > "$marker"
+            emsdk_assets=("emsdk-$HOST_RUNTIME.zip" emsdk.zip)
+        fi
+        # the marker names the release and the asset the directory holds; a bare release is emsdk.zip's
+        marker="$EMSDK_DIR/.fna-wasm-release"
+        present=""
+        if [ -f "$marker" ]; then
+            present="$(cat "$marker")"
+            [[ "$present" == */* ]] || present="$present/emsdk.zip"
+        fi
+        # the first asset present wins: the one already unpacked, or one the release has. A release can gain the
+        # machine's own asset after the fallback was unpacked, so the ones before it are looked for again.
+        emsdk_asset=""
+        for asset in "${emsdk_assets[@]}"; do
+            if [ "$present" = "$release/$asset" ]; then
+                log "FNA-WASM-Build $release $asset already present."
+                emsdk_asset="$asset"
+                break
+            fi
+            if curl -fsLI -o /dev/null "$FNA_WASM_REPO_URL/releases/download/$release/$asset" 2>/dev/null; then
+                log "Downloading FNA-WASM-Build $release $asset ..."
+                emsdk_tmp="$(mktemp -d "$WORKSPACE/.emsdk-download.XXXXXX")"
+                curl -fsSL --retry 3 -o "$emsdk_tmp/$asset" "$FNA_WASM_REPO_URL/releases/download/$release/$asset"
+                unzip -q "$emsdk_tmp/$asset" -d "$emsdk_tmp"
+                rm -rf "$EMSDK_DIR"
+                mv "$emsdk_tmp/emsdk" "$EMSDK_DIR"
+                rm -rf "$emsdk_tmp"
+                printf '%s\n' "$release/$asset" > "$marker"
+                emsdk_asset="$asset"
+                break
+            fi
+            log "FNA-WASM-Build $release has no $asset."
+        done
+        if [ -z "$emsdk_asset" ]; then
+            echo "ERROR: FNA-WASM-Build $release has none of: ${emsdk_assets[*]}" >&2
+            exit 1
         fi
     fi
 
@@ -505,6 +551,17 @@ else
     if [ ! -f "$EMSDK_DIR/emscripten/cache/sysroot/include/sys/eventfd.h" ]; then
         echo "ERROR: the emsdk in $EMSDK_DIR lacks FNA-WASM-Build's patches (no <sys/eventfd.h>, emsdk.12.patch)." >&2
         echo "       Use a release that has them: FNA_WASM_RELEASE=<tag>, or EMSDK_DIR=<frozen emsdk>." >&2
+        exit 1
+    fi
+    # FNA-WASM-Build's emsdk.zip is x86-64: elsewhere its clang runs only under an x86-64 emulator registered with
+    # binfmt_misc (FEX, qemu-user), when the release has no emsdk for the machine.
+    if ! "$EMSDK_DIR/bin/clang" --version >/dev/null 2>&1; then
+        echo "ERROR: $EMSDK_DIR/bin/clang does not run on this machine ($(uname -m))." >&2
+        if [ "$HOST_RUNTIME" != "linux-x64" ]; then
+            echo "       If it is emsdk.zip's (x86-64), register an x86-64 emulator with binfmt_misc (FEX or" >&2
+            echo "       qemu-user-static), use a release with emsdk-$HOST_RUNTIME.zip (FNA_WASM_RELEASE=<tag>)," >&2
+            echo "       or set EMSDK_DIR=<an emsdk with its patches built for $(uname -m)>." >&2
+        fi
         exit 1
     fi
     log "Using $(emcc --version | head -n 1)"

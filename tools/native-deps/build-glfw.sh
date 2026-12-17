@@ -111,7 +111,7 @@ ARCHIVE="$(find "$BUILD_DIR" -name libglfw3.a -print -quit)"
 [ -n "$ARCHIVE" ] || { echo "ERROR: libglfw3.a not built" >&2; exit 1; }
 
 mkdir -p "$OUTPUT_DIR"
-rm -rf "$OUTPUT_DIR/libglfw3.a" "$OUTPUT_DIR/glfw-include" "$OUTPUT_DIR/lib_emscripten_glfw3.js"
+rm -rf "$OUTPUT_DIR/libglfw3.a" "$OUTPUT_DIR/glfw-include"
 cp "$ARCHIVE" "$OUTPUT_DIR/libglfw3.a"
 mkdir -p "$OUTPUT_DIR/glfw-include"
 cp -r "$GLFW_SRC_DIR/include/GLFW" "$OUTPUT_DIR/glfw-include/"
