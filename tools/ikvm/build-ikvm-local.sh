@@ -276,7 +276,7 @@ if ! _dotnet_has_sdk; then
     log "No .NET ${DOTNET_CHANNEL} SDK found – installing to $DOTNET_INSTALL_DIR ..."
     mkdir -p "$DOTNET_INSTALL_DIR"
     if [ ! -f "$DOTNET_INSTALL_SCRIPT" ]; then
-        curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$DOTNET_INSTALL_SCRIPT"
+        curl -fsSL --retry 5 https://dot.net/v1/dotnet-install.sh -o "$DOTNET_INSTALL_SCRIPT"
         chmod +x "$DOTNET_INSTALL_SCRIPT"
     fi
     log "  Installing .NET ${DOTNET_CHANNEL} SDK ..."
@@ -341,7 +341,7 @@ for asset in "${NATIVE_SDK_ASSETS[@]}"; do
 
     downloaded_any=true
     log "  Downloading $asset (tag $NATIVE_SDK_VERSION) ..."
-    curl -fsSL -o "$NATIVE_SDK_DIR/$asset" "$RELEASE_BASE/$asset"
+    curl -fsSL --retry 5 -o "$NATIVE_SDK_DIR/$asset" "$RELEASE_BASE/$asset"
     tar xzf "$NATIVE_SDK_DIR/$asset" -C "$NATIVE_SDK_DIR"
     rm "$NATIVE_SDK_DIR/$asset"
     touch "$marker"
@@ -485,7 +485,7 @@ else
         # "latest" resolves to the tag it redirects to, so the marker names the release the directory holds
         release="$FNA_WASM_RELEASE"
         if [ "$release" = "latest" ]; then
-            release="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$FNA_WASM_REPO_URL/releases/latest")"
+            release="$(curl -fsSLI --retry 5 -o /dev/null -w '%{url_effective}' "$FNA_WASM_REPO_URL/releases/latest")"
             release="${release##*/}"
         fi
         if [ -z "$release" ] || [ "$release" = "latest" ]; then
@@ -515,10 +515,10 @@ else
                 emsdk_asset="$asset"
                 break
             fi
-            if curl -fsLI -o /dev/null "$FNA_WASM_REPO_URL/releases/download/$release/$asset" 2>/dev/null; then
+            if curl -fsLI --retry 5 -o /dev/null "$FNA_WASM_REPO_URL/releases/download/$release/$asset" 2>/dev/null; then
                 log "Downloading FNA-WASM-Build $release $asset ..."
                 emsdk_tmp="$(mktemp -d "$WORKSPACE/.emsdk-download.XXXXXX")"
-                curl -fsSL --retry 3 -o "$emsdk_tmp/$asset" "$FNA_WASM_REPO_URL/releases/download/$release/$asset"
+                curl -fsSL --retry 5 -o "$emsdk_tmp/$asset" "$FNA_WASM_REPO_URL/releases/download/$release/$asset"
                 unzip -q "$emsdk_tmp/$asset" -d "$emsdk_tmp"
                 rm -rf "$EMSDK_DIR"
                 mv "$emsdk_tmp/emsdk" "$EMSDK_DIR"

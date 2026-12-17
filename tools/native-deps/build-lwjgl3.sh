@@ -21,6 +21,10 @@ EXPECTED_EMSDK_VERSION="${EXPECTED_EMSDK_VERSION:-6.0.3}"
 ANT_VERSION="${ANT_VERSION:-1.10.15}"
 ANT_BASE_URL="${ANT_BASE_URL:-https://archive.apache.org/dist/ant/binaries}"
 ANT_CACHE_ROOT="${ANT_CACHE_ROOT:-$WORKSPACE/.cache}"
+# Optional directory holding a copy of lwjgl3/bin/libs (the jars LWJGL's Ant build downloads from Maven Central: the
+# Kotlin compiler and friends). CI restores it from actions/cache so a fresh clone does not hit Maven Central, which
+# rate-limits runner IPs (HTTP 429).
+LWJGL_LIBS_CACHE="${LWJGL_LIBS_CACHE:-}"
 
 OUTPUT_DIR="${OUTPUT_DIR:-}"
 VARIANT="${VARIANT:-mt}"
@@ -37,6 +41,7 @@ Options:
   --lwjgl-ref=<ref>            LWJGL git ref/tag (default: 3.4.3).
   --lwjgl-patch=<path>         Optional patch to apply to lwjgl clone.
   --ant-cache-root=<path>      Persistent Apache Ant cache root.
+  --libs-cache=<path>          Persistent copy of LWJGL's downloaded dependency jars.
   --tmp-dir=<path>             Temporary build directory (default: mktemp).
   --keep-tmp                   Keep temporary build directory.
   -h, --help                   Show this help message.
@@ -48,6 +53,7 @@ Environment overrides:
   LWJGL_PATCH
   EXPECTED_EMSDK_VERSION
   ANT_CACHE_ROOT
+  LWJGL_LIBS_CACHE
 EOF
 }
 
@@ -58,6 +64,7 @@ for arg in "$@"; do
         --lwjgl-ref=*) LWJGL_REF="${arg#*=}" ;;
         --lwjgl-patch=*) LWJGL_PATCH="${arg#*=}" ;;
         --ant-cache-root=*) ANT_CACHE_ROOT="${arg#*=}" ;;
+        --libs-cache=*) LWJGL_LIBS_CACHE="${arg#*=}" ;;
         --tmp-dir=*) TMP_DIR="${arg#*=}" ;;
         --keep-tmp) KEEP_TMP="true" ;;
         -h|--help)
@@ -118,7 +125,7 @@ setup_ant() {
     if [ ! -x "$ant_root/bin/ant" ]; then
         if [ ! -f "$ant_archive" ]; then
             log "Downloading Apache Ant $ANT_VERSION" >&2
-            curl -fsSL -o "$ant_archive" "$ANT_BASE_URL/apache-ant-$ANT_VERSION-bin.tar.gz"
+            curl -fsSL --retry 5 -o "$ant_archive" "$ANT_BASE_URL/apache-ant-$ANT_VERSION-bin.tar.gz"
         else
             log "Using cached Apache Ant archive: $ant_archive" >&2
         fi
@@ -398,6 +405,23 @@ rm -rf "$LWJGL_SRC_DIR/bin/classes/templates"
 
 ANT_CMD="$(setup_ant)"
 
+# Seed bin/libs from the dependency cache. The cache records the LWJGL ref its jars are for; a cache from another ref
+# is ignored (Ant downloads afresh and the cache is rewritten below). touch.txt is restamped because Ant's
+# check-dependencies only skips the downloads when it is newer than update-dependencies.xml, which the clone just wrote.
+LWJGL_LIBS_DIR="$LWJGL_SRC_DIR/bin/libs"
+LWJGL_LIBS_CACHE_REF_FILE="${LWJGL_LIBS_CACHE:+$LWJGL_LIBS_CACHE/.lwjgl-ref}"
+if [ -n "$LWJGL_LIBS_CACHE" ] && [ ! -f "$LWJGL_LIBS_DIR/touch.txt" ] && [ -f "$LWJGL_LIBS_CACHE/touch.txt" ]; then
+    if [ "$(cat "$LWJGL_LIBS_CACHE_REF_FILE" 2>/dev/null)" = "$LWJGL_REF" ]; then
+        log "Seeding lwjgl3 dependencies from $LWJGL_LIBS_CACHE"
+        mkdir -p "$LWJGL_LIBS_DIR"
+        cp -a "$LWJGL_LIBS_CACHE/." "$LWJGL_LIBS_DIR/"
+        rm -f "$LWJGL_LIBS_DIR/.lwjgl-ref"
+        touch "$LWJGL_LIBS_DIR/touch.txt"
+    else
+        log "Ignoring $LWJGL_LIBS_CACHE: it holds dependencies for another LWJGL ref."
+    fi
+fi
+
 # Enable every LWJGL 3.4.3 binding on the Java side. The native archives built
 # further down only cover the handful of modules we ship native code for
 # (core/opengl/stb/tinyfd + friends), but the jar carries the *full* Java binding
@@ -410,6 +434,21 @@ build_binding_args "all" ALL_BINDING_ARGS
 log "Compiling lwjgl3 Java classes with Ant"
 (cd "$LWJGL_SRC_DIR" && env JAVA8_HOME="$JAVA8_HOME_DETECTED" "$ANT_CMD" "${ALL_BINDING_ARGS[@]}" compile-templates)
 (cd "$LWJGL_SRC_DIR" && env JAVA8_HOME="$JAVA8_HOME_DETECTED" "$ANT_CMD" "${ALL_BINDING_ARGS[@]}" compile)
+
+# Ant has every dependency now: refresh the cache from it if it is missing or for another ref.
+if [ -n "$LWJGL_LIBS_CACHE" ] && [ -f "$LWJGL_LIBS_DIR/touch.txt" ] \
+    && [ "$(cat "$LWJGL_LIBS_CACHE_REF_FILE" 2>/dev/null)" != "$LWJGL_REF" ]; then
+    # only a directory this script wrote (or an empty one) is replaced
+    if [ -d "$LWJGL_LIBS_CACHE" ] && [ ! -f "$LWJGL_LIBS_CACHE_REF_FILE" ] && [ -n "$(ls -A "$LWJGL_LIBS_CACHE")" ]; then
+        echo "ERROR: $LWJGL_LIBS_CACHE is not empty and is not an lwjgl3 dependency cache; not replacing it." >&2
+        exit 1
+    fi
+    log "Saving lwjgl3 dependencies to $LWJGL_LIBS_CACHE"
+    rm -rf "$LWJGL_LIBS_CACHE"
+    mkdir -p "$LWJGL_LIBS_CACHE"
+    cp -a "$LWJGL_LIBS_DIR/." "$LWJGL_LIBS_CACHE/"
+    printf '%s\n' "$LWJGL_REF" > "$LWJGL_LIBS_CACHE_REF_FILE"
+fi
 
 LWJGL_CLASSES_ROOT="$LWJGL_SRC_DIR/bin/classes/lwjgl"
 CORE_CLASSES_DIR="$LWJGL_CLASSES_ROOT/core"

@@ -168,9 +168,19 @@ jobs:
         shell: bash
         run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-libffi.sh" --variant="${{ matrix.variant }}"
 
+      # The jars LWJGL's Ant build downloads from Maven Central (kotlinc and friends), which rate-limits runner IPs
+      # (HTTP 429). build-lwjgl3.sh checks that the cache is for its LWJGL ref, so an older cache is safe to restore.
+      - name: Cache lwjgl3 dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/lwjgl3-libs
+          key: lwjgl3-libs-${{ hashFiles('tools/native-deps/build-lwjgl3.sh') }}
+          restore-keys: |
+            lwjgl3-libs-
+
       - name: build lwjgl3
         shell: bash
-        run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-lwjgl3.sh" --variant="${{ matrix.variant }}"
+        run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-lwjgl3.sh" --variant="${{ matrix.variant }}" --libs-cache="$HOME/.cache/lwjgl3-libs"
 
       # The libraries LWJGL binds through function pointers for Minecraft's Vulkan path (26.2 once a Vulkan loader is
       # there) and for every 26.3 shader: shaderc (GLSL -> SPIR-V) and SPIRV-Cross (reflection, SPIR-V -> GLSL)
