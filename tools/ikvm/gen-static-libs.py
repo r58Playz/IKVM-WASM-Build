@@ -88,7 +88,9 @@ Symbol list format (--symbol-list)
     Bulk-add symbols from a text file (one entry per line; blank lines and
     lines starting with # are ignored). Each entry is either a bare identifier
     or a full C function declaration, exactly as in --add-symbol. Equivalent
-    to repeating --add-symbol for every entry. Useful for JS-backed emscripten
+    to repeating --add-symbol for every entry. A FAKE_PATH no FAKE_PATH:ARCHIVE
+    pair names becomes a library of just the listed symbols (e.g. libc.so.6
+    for the libc functions linked anyway). Useful for JS-backed emscripten
     libraries (e.g. -lopenal) where there is no .a archive to nm-scan: pair a
     tiny stub archive that provides any missing real symbols with a
     --symbol-list that names every function the JS lib exports — preferably
@@ -281,15 +283,136 @@ def _parse_wasm_objdump(text: str) -> dict[str, str]:
     return out
 
 
+_WASM_VALTYPE: dict[int, str] = {0x7F: "i32", 0x7E: "i64", 0x7D: "f32", 0x7C: "f64"}
+
+
+def _parse_wasm_object(data: bytes) -> dict[str, str]:
+    """Read the signatures of a relocatable wasm object's defined functions directly, as `_parse_wasm_objdump` reads
+    them from `wasm-objdump -x`: the type and function sections give each defined function its type, the "linking"
+    custom section's symbol table its name. Used when wabt's wasm-objdump is not installed (llvm-objdump does not
+    print signatures)."""
+    if data[:4] != b"\0asm":
+        return {}
+
+    def leb(pos: int) -> tuple[int, int]:
+        result = shift = 0
+        while True:
+            b = data[pos]
+            pos += 1
+            result |= (b & 0x7F) << shift
+            shift += 7
+            if not b & 0x80:
+                return result, pos
+
+    def name_at(pos: int) -> tuple[str, int]:
+        ln, pos = leb(pos)
+        return data[pos:pos + ln].decode("utf-8", "replace"), pos + ln
+
+    def skip_limits(pos: int) -> int:
+        flags, pos = leb(pos)
+        _, pos = leb(pos)
+        if flags & 1:
+            _, pos = leb(pos)
+        return pos
+
+    types: list[tuple[list[str], str]] = []
+    func_types: list[int] = []
+    imported_funcs = 0
+    symbols: list[tuple[int, str]] = []  # (function index, name) of each defined function
+    pos = 8
+    while pos < len(data):
+        sec_id = data[pos]
+        size, pos = leb(pos + 1)
+        end = pos + size
+        if sec_id == 1:  # type: 0x60, params, results
+            count, p = leb(pos)
+            for _ in range(count):
+                n, p = leb(p + 1)
+                params = [_WASM_VALTYPE.get(data[p + i], "?") for i in range(n)]
+                n, p = leb(p + n)
+                results = [_WASM_VALTYPE.get(data[p + i], "?") for i in range(n)]
+                p += n
+                # _wasm_decl turns "?" (a vector, reference or multi-value type) into no declaration
+                types.append((params, results[0] if len(results) == 1 else "?" if results else ""))
+        elif sec_id == 2:  # import: imported functions come first in the function index space
+            count, p = leb(pos)
+            for _ in range(count):
+                _, p = name_at(p)
+                _, p = name_at(p)
+                kind = data[p]
+                p += 1
+                if kind == 0:  # function: type index
+                    imported_funcs += 1
+                    _, p = leb(p)
+                elif kind == 1:  # table: reference type, limits
+                    p = skip_limits(p + 1)
+                elif kind == 2:  # memory: limits
+                    p = skip_limits(p)
+                elif kind == 3:  # global: value type, mutability
+                    p += 2
+                elif kind == 4:  # tag: attribute, type index
+                    _, p = leb(p + 1)
+                else:
+                    return {}
+        elif sec_id == 3:  # function: a type index per defined function
+            count, p = leb(pos)
+            for _ in range(count):
+                t, p = leb(p)
+                func_types.append(t)
+        elif sec_id == 0:
+            sec_name, p = name_at(pos)
+            if sec_name == "linking":
+                _, p = leb(p)  # version
+                while p < end:
+                    sub_type = data[p]
+                    sub_size, p = leb(p + 1)
+                    sub_end = p + sub_size
+                    if sub_type == 8:  # WASM_SYMBOL_TABLE
+                        count, q = leb(p)
+                        for _ in range(count):
+                            kind = data[q]
+                            flags, q = leb(q + 1)
+                            undefined = flags & 0x10  # WASM_SYM_UNDEFINED
+                            if kind in (0, 2, 4, 5):  # function, global, tag, table: index, then a name if defined
+                                index, q = leb(q)
+                                name = None
+                                if not undefined or flags & 0x40:  # WASM_SYM_EXPLICIT_NAME
+                                    name, q = name_at(q)
+                                if kind == 0 and not undefined:
+                                    symbols.append((index, name))
+                            elif kind == 1:  # data: name, then segment, offset and size if defined
+                                _, q = name_at(q)
+                                if not undefined:
+                                    for _ in range(3):
+                                        _, q = leb(q)
+                            elif kind == 3:  # section
+                                _, q = leb(q)
+                            else:
+                                break
+                    p = sub_end
+        pos = end
+
+    out: dict[str, str] = {}
+    for index, name in symbols:
+        local = index - imported_funcs
+        if 0 <= local < len(func_types) and func_types[local] < len(types):
+            params, ret = types[func_types[local]]
+            decl = _wasm_decl(ret, params, name)
+            if decl is not None:
+                out[name] = decl
+    return out
+
+
 def _get_wasm_signatures(
     archive: str,
-    objdump_exe: str,
+    objdump_exe: str | None,
     ar_exe: str,
 ) -> dict[str, str]:
     """Extract C declarations for every locally-defined function in archive.
 
     Extracts each .o member of the archive (via llvm-ar/ar) into a tempdir,
-    runs wasm-objdump -x on each, and aggregates parsed signatures.
+    runs wasm-objdump -x on each, and aggregates parsed signatures. Without
+    wasm-objdump (objdump_exe None), reads each object with _parse_wasm_object.
     """
     sigs: dict[str, str] = {}
     with tempfile.TemporaryDirectory(prefix="genstaticlibs_wasm_") as tmp:
@@ -330,6 +453,11 @@ def _get_wasm_signatures(
         for member in members:
             obj_path = os.path.join(tmp, member)
             if not os.path.isfile(obj_path):
+                continue
+            if objdump_exe is None:
+                with open(obj_path, "rb") as f:
+                    for name, decl in _parse_wasm_object(f.read()).items():
+                        sigs.setdefault(name, decl)
                 continue
             try:
                 dump = subprocess.run(
@@ -553,9 +681,13 @@ def generate(
         # Suppress the pedantic function-pointer → void* warning emitted by
         # -Wpedantic / -Wstrict-prototypes; the cast is intentional here and
         # is the same pattern used by POSIX dlsym().
+        # The declarations are wasm-level signatures (int for a pointer), so a C library function in a table (the
+        # libc.so.6 one, say) gets a declaration that differs from clang's builtin in C types, not in wasm types.
         out.append("#pragma clang diagnostic push\n")
         out.append('#pragma clang diagnostic ignored "-Wpedantic"\n')
-        out.append('#pragma clang diagnostic ignored "-Wstrict-prototypes"\n\n')
+        out.append('#pragma clang diagnostic ignored "-Wstrict-prototypes"\n')
+        out.append('#pragma clang diagnostic ignored "-Wincompatible-library-redeclaration"\n')
+        out.append('#pragma clang diagnostic ignored "-Wbuiltin-requires-header"\n\n')
         for sym, sym_type in all_syms.items():
             if sym in signatures:
                 out.append(f"extern {signatures[sym]};\n")
@@ -711,11 +843,12 @@ def main() -> int:
         metavar="TOOL",
         default=None,
         help=(
-            "wasm-objdump (wabt) or llvm-objdump binary used to extract per-"
-            "function WASM signatures from each archive. When found, signatures "
-            "are emitted as proper C prototypes instead of K&R `extern void f();` "
-            "— which is required for call_indirect to dispatch correctly. Pass "
-            "--no-wasm-objdump to disable. Default: auto-detect."
+            "wasm-objdump (wabt) binary used to extract per-function WASM "
+            "signatures from each archive; without it the objects are read "
+            "directly. Signatures are emitted as proper C prototypes instead of "
+            "K&R `extern void f();` — which is required for call_indirect to "
+            "dispatch correctly. Pass --no-wasm-objdump to disable. Default: "
+            "auto-detect."
         ),
     )
     parser.add_argument(
@@ -987,30 +1120,27 @@ def main() -> int:
     # symbols and rarely-called functions.
     wasm_objdump_exe: str | None = None
     wasm_ar_exe: str | None = None
+    use_signatures = False
     if not args.no_wasm_objdump:
-        wasm_objdump_exe = _find_tool(
-            args.wasm_objdump, ["wasm-objdump", "llvm-objdump"]
-        )
+        wasm_objdump_exe = _find_tool(args.wasm_objdump, ["wasm-objdump"])
+        # Only wabt's wasm-objdump prints the Type/Function sections _parse_wasm_objdump reads (llvm-objdump does
+        # not, which used to yield no signatures at all); without it the objects are read directly.
+        if wasm_objdump_exe and not os.path.basename(wasm_objdump_exe).startswith("wasm-objdump"):
+            wasm_objdump_exe = None
         wasm_ar_exe = _find_tool(args.ar, ["llvm-ar", "ar"])
-        if wasm_objdump_exe and wasm_ar_exe:
+        if wasm_ar_exe:
+            use_signatures = True
             print(
-                f"Using wasm-objdump: {wasm_objdump_exe} (ar: {wasm_ar_exe}) "
+                f"Using {wasm_objdump_exe or 'the built-in wasm object reader'} (ar: {wasm_ar_exe}) "
                 f"for signature extraction",
                 file=sys.stderr,
             )
         else:
-            missing = []
-            if not wasm_objdump_exe:
-                missing.append("wasm-objdump/llvm-objdump")
-            if not wasm_ar_exe:
-                missing.append("llvm-ar/ar")
             print(
-                f"warning: skipping WASM signature extraction; missing tools: "
-                f"{', '.join(missing)} (extern decls will be K&R, which silently "
-                f"breaks call_indirect under wasm legalization)",
+                "warning: skipping WASM signature extraction; missing tools: llvm-ar/ar (extern decls will be "
+                "K&R, which silently breaks call_indirect under wasm legalization)",
                 file=sys.stderr,
             )
-            wasm_objdump_exe = None
 
     # Extract symbols from each archive
     libraries: list[tuple[str, list[tuple[str, str]]]] = []
@@ -1030,7 +1160,7 @@ def main() -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
 
-        if wasm_objdump_exe and wasm_ar_exe:
+        if use_signatures:
             extracted = _get_wasm_signatures(archive, wasm_objdump_exe, wasm_ar_exe)
             for sym, decl in extracted.items():
                 auto_signatures.setdefault(sym, decl)
@@ -1068,6 +1198,17 @@ def main() -> int:
             f"{'s' if len(unique_syms) != 1 else ''}",
             file=sys.stderr,
         )
+        libraries.append((fake_path, unique_syms))
+        total_syms += len(unique_syms)
+
+    # A FAKE_PATH named only by --add-symbol/--symbol-list, with no archive, is a library of just those symbols:
+    # functions some other linked archive (libc, say) defines, registered under a library name of their own.
+    scanned_paths = {fake_path for fake_path, _ in pairs}
+    for fake_path, sym_map in manual_symbols.items():
+        if fake_path in scanned_paths:
+            continue
+        unique_syms = [(sym, "T") for sym in sym_map]
+        print(f"    {fake_path}: {len(unique_syms)} listed symbol{'s' if len(unique_syms) != 1 else ''}", file=sys.stderr)
         libraries.append((fake_path, unique_syms))
         total_syms += len(unique_syms)
 

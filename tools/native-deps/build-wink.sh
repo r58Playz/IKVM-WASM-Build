@@ -2,7 +2,8 @@
 # build-wink.sh - builds mesa-wink (Mesa's OpenGL and Vulkan on WebGPU) for one variant and stages its archives and
 # JS libraries in out/<variant>/:
 #
-#   libwink.a libwink_webgpu.a libwink_tint.a   mesa-wink (st/mesa + gex_wgpu + wvk + Tint + emdawnwebgpu's webgpu.cpp)
+#   libwink.a libwink_webgpu.a libwink_tint.a   mesa-wink (st/mesa + gex_wgpu + wvk + Tint + emdawnwebgpu's webgpu.cpp);
+#                                               libwink_tint.a has the link's SPIRV-Tools, at spirv-tools.env's revision
 #   wink-js/NN-<name>.js                        wink's --js-library files, numbered in the order the link passes them
 #   wink-include/                               wink.h (for SDL's wink backend)
 #
@@ -42,6 +43,11 @@ if [ ! -e "$WINK_SRC_DIR/.git" ]; then
     git -C "$WINK_SRC_DIR" checkout -B wink "$MESA_WINK_REF"
 fi
 log "mesa-wink working checkout @ $(git -C "$WINK_SRC_DIR" rev-parse --short=12 HEAD)$( [ -n "$(git -C "$WINK_SRC_DIR" status --porcelain --untracked-files=no)" ] && echo ' (with uncommitted changes)')"
+
+# Tint's SPIRV-Tools is the link's only one (libshaderc.a has none): the revisions in spirv-tools.env, shaderc's.
+# shellcheck source=spirv-tools.env
+. "$SCRIPT_DIR/spirv-tools.env"
+export WINK_SPIRV_TOOLS_REV="$SPIRV_TOOLS_REV" WINK_SPIRV_HEADERS_REV="$SPIRV_HEADERS_REV"
 
 if [ "$SKIP_BUILD" != 1 ]; then
     bash "$WINK_SRC_DIR/wink/build.sh" --variant="$VARIANT"

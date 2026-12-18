@@ -115,7 +115,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/mesa-wink
-          key: mesa-wink-${{ matrix.variant }}-emsdk${{ env.EMSDK_VERSION }}-${{ hashFiles('tools/native-deps/build-wink.sh') }}
+          key: mesa-wink-${{ matrix.variant }}-emsdk${{ env.EMSDK_VERSION }}-${{ hashFiles('tools/native-deps/build-wink.sh', 'tools/native-deps/spirv-tools.env') }}
 
       # mesa-wink, then SDL3 with ikvm-wasm's patch (GL and Vulkan on wink, no JS event loop needed), then GLFW on SDL3
       - name: build wink
@@ -181,6 +181,12 @@ jobs:
       - name: build lwjgl3
         shell: bash
         run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-lwjgl3.sh" --variant="${{ matrix.variant }}" --libs-cache="$HOME/.cache/lwjgl3-libs"
+
+      # JNA 5.19.1 (core + jna-platform in one jar) and jnidispatch, on the libffi above: replaces the JNA of every
+      # Minecraft version, and what mods bring
+      - name: build jna
+        shell: bash
+        run: bash "$GITHUB_WORKSPACE/tools/native-deps/build-jna.sh" --variant="${{ matrix.variant }}"
 
       # The libraries LWJGL binds through function pointers for Minecraft's Vulkan path (26.2 once a Vulkan loader is
       # there) and for every 26.3 shader: shaderc (GLSL -> SPIR-V) and SPIRV-Cross (reflection, SPIR-V -> GLSL)
@@ -275,6 +281,11 @@ jobs:
 
           cp java-native-deps/mt/libffi.a release/libffi-mt.a
           cp java-native-deps/st/libffi.a release/libffi-st.a
+
+          cp java-native-deps/mt/jna.jar release/jna-mt.jar
+          cp java-native-deps/mt/libjnidispatch.a release/libjnidispatch-mt.a
+          cp java-native-deps/st/jna.jar release/jna-st.jar
+          cp java-native-deps/st/libjnidispatch.a release/libjnidispatch-st.a
 
       - name: Create release
         uses: ncipollo/release-action@v1

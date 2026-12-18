@@ -7,6 +7,8 @@
 /tools/ikvm/.emsdk-download.*
 /tools/native-deps/libffi
 /tools/native-deps/lwjgl3
+/tools/native-deps/jna
+/tools/native-deps/test/jna/build
 /tools/native-deps/mesa-wink
 /tools/native-deps/out
 /tools/native-deps/.cache

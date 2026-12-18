@@ -1,0 +1,465 @@
+diff --git a/native/callback.c b/native/callback.c
+index 7872693..b2a01bc 100644
+--- a/native/callback.c
++++ b/native/callback.c
+@@ -134,8 +134,11 @@ create_callback(JNIEnv* env, jobject obj, jobject method,
+   argc = (*env)->GetArrayLength(env, arg_classes);
+ 
+   cb = (callback *)calloc(1, sizeof(callback));
++#ifndef __EMSCRIPTEN__
++  /* wasm: allocated from libffi's pool once cb->cif is ready (below) */
+   cb->closure = ffi_closure_alloc(sizeof(ffi_closure), &cb->x_closure);
+   cb->saved_x_closure = cb->x_closure;
++#endif
+   cb->object = (*env)->NewWeakGlobalRef(env, obj);
+   cb->methodID = (*env)->FromReflectedMethod(env, method);
+ 
+@@ -299,8 +302,15 @@ create_callback(JNIEnv* env, jobject obj, jobject method,
+     }
+     status = ffi_prep_cif_var(&cb->java_cif, java_abi, 3, argc+3, java_return_type, cb->java_arg_types);
+     if (!ffi_error(env, "callback setup (2)", status)) {
++#ifdef __EMSCRIPTEN__
++      if (jna_wasm_alloc_closure(env, &cb->closure, &cb->cif, dispatch_callback, cb, &cb->x_closure) != FFI_OK) {
++        goto failure_cleanup; /* thrown already */
++      }
++      cb->saved_x_closure = cb->x_closure;
++#else
+       ffi_prep_closure_loc(cb->closure, &cb->cif, dispatch_callback, cb,
+                            cb->x_closure);
++#endif
+ #ifdef DLL_FPTRS
+       // Find an available function pointer and assign it
+       if (in_dll) {
+diff --git a/native/dispatch.c b/native/dispatch.c
+index 8a03a64..7dbaf51 100644
+--- a/native/dispatch.c
++++ b/native/dispatch.c
+@@ -109,6 +109,90 @@ static inline char * STR_ERROR(int code) {
+ #define LOAD_LIBRARY(NAME,OPTS) dlopen(NAME, OPTS)
+ #endif
+ 
++#ifdef __EMSCRIPTEN__
++/* Wasm (ikvm-wasm): every native library is linked into the one module, without -sMAIN_MODULE, so dlopen/dlsym cannot
++ * work. IKVM's JVM_LoadLibrary/JVM_FindLibraryEntry look libraries up in the jvm_static_libs[] registry that
++ * gen-static-libs.py generates (statics.c); JNA looks in the same registry, whose layout this mirrors
++ * (jvm_emscripten_dynlib.h).
++ *   - a name matches an entry by its exact path, then by basename, so /tmp/jna/libc.so.6 and libc.so.6 both resolve
++ *   - NULL, the "current process" JNA asks for when it loads "c" on Linux, searches libc.so.6 first and then every
++ *     registered library, standing in for RTLD_DEFAULT */
++typedef struct { const char *name; void *ptr; } jna_wasm_symbol;
++typedef struct { const char *path; const jna_wasm_symbol *symbols; } jna_wasm_library;
++extern const jna_wasm_library jvm_static_libs[];
++
++static const jna_wasm_library jna_wasm_process = { "<process>", NULL };
++static __thread char jna_wasm_last_error[512];
++
++static const char *jna_wasm_basename(const char *path) {
++  const char *slash = strrchr(path, '/');
++  return slash ? slash + 1 : path;
++}
++
++static void *jna_wasm_dlopen(const char *name) {
++  const jna_wasm_library *lib;
++  if (name == NULL) {
++    return (void *)&jna_wasm_process;
++  }
++  for (lib = jvm_static_libs; lib->path != NULL; lib++) {
++    if (strcmp(lib->path, name) == 0) {
++      return (void *)lib;
++    }
++  }
++  for (lib = jvm_static_libs; lib->path != NULL; lib++) {
++    if (strcmp(jna_wasm_basename(lib->path), jna_wasm_basename(name)) == 0) {
++      return (void *)lib;
++    }
++  }
++  snprintf(jna_wasm_last_error, sizeof(jna_wasm_last_error),
++           "%s: not in the wasm static library registry (add it to the gen-static-libs.py input list)", name);
++  return NULL;
++}
++
++static void *jna_wasm_find(const jna_wasm_library *lib, const char *name) {
++  const jna_wasm_symbol *sym;
++  if (lib->symbols == NULL) {
++    return NULL;
++  }
++  for (sym = lib->symbols; sym->name != NULL; sym++) {
++    if (strcmp(sym->name, name) == 0) {
++      return sym->ptr;
++    }
++  }
++  return NULL;
++}
++
++static void *jna_wasm_dlsym(void *handle, const char *name) {
++  const jna_wasm_library *lib;
++  void *ptr;
++  if (handle != (void *)&jna_wasm_process) {
++    return jna_wasm_find((const jna_wasm_library *)handle, name);
++  }
++  if ((lib = jna_wasm_dlopen("libc.so.6")) != NULL && (ptr = jna_wasm_find(lib, name)) != NULL) {
++    return ptr;
++  }
++  for (lib = jvm_static_libs; lib->path != NULL; lib++) {
++    if ((ptr = jna_wasm_find(lib, name)) != NULL) {
++      return ptr;
++    }
++  }
++  return NULL;
++}
++
++#undef LOAD_LIBRARY
++#define LOAD_LIBRARY(NAME,OPTS) jna_wasm_dlopen(NAME)
++#undef FREE_LIBRARY
++#define FREE_LIBRARY(HANDLE) 0
++#undef FIND_ENTRY
++#define FIND_ENTRY(HANDLE, NAME) jna_wasm_dlsym(HANDLE, NAME)
++#define LOAD_ERROR jna_wasm_load_error
++static inline char *jna_wasm_load_error(void) {
++  char *buf = (char *)malloc(strlen(jna_wasm_last_error) + 1);
++  strcpy(buf, jna_wasm_last_error);
++  return buf;
++}
++#endif /* __EMSCRIPTEN__ */
++
+ #include <stdlib.h>
+ #include <wchar.h>
+ #include <jni.h>
+@@ -430,6 +514,57 @@ throwByName(JNIEnv *env, const char *name, const char *msg)
+   }
+ }
+ 
++#ifdef __EMSCRIPTEN__
++/* The pool notation of tools/native-deps/closure-sigs (gen-libffi-closure-pool.py) for one type, classified the way the
++   wasm libffi classifies it: a struct of a single element (at most 16 bytes) is that element; any other struct is
++   returned through an sret pointer (S) and passed as a pointer (P), as is a returned long double. */
++static char jna_wasm_closure_cat(const ffi_type *type, int is_ret) {
++  while (type != NULL && type->type == FFI_TYPE_STRUCT && type->size <= 16 && type->elements != NULL) {
++    if (type->elements[0] == NULL) return 'V';
++    if (type->elements[1] != NULL) break;
++    type = type->elements[0];
++  }
++  if (type == NULL) return '?';
++  switch (type->type) {
++  case FFI_TYPE_VOID: return 'V';
++  case FFI_TYPE_INT: case FFI_TYPE_UINT8: case FFI_TYPE_SINT8: case FFI_TYPE_UINT16: case FFI_TYPE_SINT16:
++  case FFI_TYPE_UINT32: case FFI_TYPE_SINT32: return 'I';
++  case FFI_TYPE_UINT64: case FFI_TYPE_SINT64: return 'J';
++  case FFI_TYPE_FLOAT: return 'F';
++  case FFI_TYPE_DOUBLE: return 'D';
++  case FFI_TYPE_POINTER: return 'P';
++  case FFI_TYPE_STRUCT: return is_ret ? 'S' : 'P';
++  case FFI_TYPE_LONGDOUBLE: return is_ret ? 'S' : '?';
++  default: return '?';
++  }
++}
++
++ffi_status
++jna_wasm_alloc_closure(JNIEnv* env, ffi_closure** closure, ffi_cif* cif,
++                       void (*fun)(ffi_cif*,void*,void**,void*), void* user_data, void** code) {
++  char sig[32], msg[MSG_SIZE];
++  unsigned i, n = 0;
++  ffi_status status = ffi_alloc_prep_closure(closure, cif, fun, user_data, code);
++  if (status == FFI_OK) {
++    return status;
++  }
++  sig[n++] = jna_wasm_closure_cat(cif->rtype, 1);
++  sig[n++] = '_';
++  for (i = 0; i < cif->nargs && n < sizeof(sig) - 4; i++) {
++    sig[n++] = jna_wasm_closure_cat(cif->arg_types[i], 0);
++  }
++  if (i < cif->nargs) {
++    sig[n++] = '.'; sig[n++] = '.'; sig[n++] = '.';
++  }
++  sig[n] = 0;
++  snprintf(msg, sizeof(msg),
++           "JNA closure signature %s is not in the wasm libffi closure pool, or all of its slots are in use "
++           "(add it to tools/native-deps/closure-sigs/jna.txt in ikvm-wasm-build)", sig);
++  throwByName(env, EUnsatisfiedLink, msg);
++  return status;
++}
++#endif /* __EMSCRIPTEN__ */
++
+ /** Translate FFI errors into exceptions. */
+ jboolean
+ ffi_error(JNIEnv* env, const char* op, ffi_status status) {
+@@ -3562,6 +3697,16 @@ Java_com_sun_jna_Native_registerMethod(JNIEnv *env, jclass UNUSED(ncls),
+     goto cleanup;
+   }
+ 
++#ifdef __EMSCRIPTEN__
++  {
++    ffi_closure *pooled;
++    status = jna_wasm_alloc_closure(env, &pooled, closure_cif, dispatch_direct, data, &code);
++    if (status != FFI_OK) {
++      goto cleanup;
++    }
++    closure = pooled;
++  }
++#else
+   closure = ffi_closure_alloc(sizeof(ffi_closure), &code);
+   if (closure == NULL) {
+     throwByName(env, EUnsupportedOperation, "Failed to allocate closure");
+@@ -3573,6 +3718,7 @@ Java_com_sun_jna_Native_registerMethod(JNIEnv *env, jclass UNUSED(ncls),
+     throwByName(env, EError, "Native method linkage failed");
+     goto cleanup;
+   }
++#endif
+ 
+   {
+     JNINativeMethod m = { (char*)cname, (char*)sig, code };
+@@ -3627,6 +3773,14 @@ Java_com_sun_jna_Native_ffi_1prep_1closure(JNIEnv *env, jclass UNUSED(cls), jlon
+     free(cb);
+     return 0;
+   }
++#ifdef __EMSCRIPTEN__
++  s = jna_wasm_alloc_closure(env, &cb->closure, L2A(cif), &closure_handler, cb, &cb->x_closure);
++  if (s != FFI_OK) {
++    (*env)->DeleteWeakGlobalRef(env, cb->object);
++    free(cb);
++    return 0;
++  }
++#else
+   cb->closure = ffi_closure_alloc(sizeof(ffi_closure), L2A(&cb->x_closure));
+   if (cb->closure == NULL) {
+     (*env)->DeleteWeakGlobalRef(env, cb->object);
+@@ -3643,6 +3797,7 @@ Java_com_sun_jna_Native_ffi_1prep_1closure(JNIEnv *env, jclass UNUSED(cls), jlon
+     free(cb);
+     return 0;
+   }
++#endif
+   return A2L(cb);
+ }
+ 
+diff --git a/native/dispatch.h b/native/dispatch.h
+index aa50231..b378946 100644
+--- a/native/dispatch.h
++++ b/native/dispatch.h
+@@ -221,6 +221,13 @@ extern jobject new_object(JNIEnv*, char, void*, jboolean, const char*);
+ extern jboolean is_protected();
+ extern int get_conversion_flag(JNIEnv*, jclass);
+ extern jboolean ffi_error(JNIEnv*,const char*,ffi_status);
++#ifdef __EMSCRIPTEN__
++/* The wasm libffi (ikvm-wasm's libffi.patch) has no ffi_closure_alloc: a closure comes from its pool of pre-emitted
++   wrappers for the cif's signature, through ffi_alloc_prep_closure. On failure this throws UnsatisfiedLinkError naming
++   the signature. */
++extern ffi_status jna_wasm_alloc_closure(JNIEnv*, ffi_closure**, ffi_cif*,
++                                         void (*)(ffi_cif*,void*,void**,void*), void*, void**);
++#endif
+ 
+ extern const char* newCStringUTF8(JNIEnv*, jstring);
+ extern jobject newJavaPointer(JNIEnv*, void*);
+diff --git a/src/com/sun/jna/Memory.java b/src/com/sun/jna/Memory.java
+index cea967e..613a770 100644
+--- a/src/com/sun/jna/Memory.java
++++ b/src/com/sun/jna/Memory.java
+@@ -209,6 +209,18 @@ public class Memory extends Pointer implements Closeable {
+         return size;
+     }
+ 
++    /** @deprecated JNA 3.x API removed in 4.0, kept (ikvm-wasm) for code compiled against it; use {@link #size()} */
++    @Deprecated
++    public long getSize() {
++        return size();
++    }
++
++    /** @deprecated JNA 3.x API removed in 4.0, kept (ikvm-wasm) for code compiled against it; use {@link #valid()} */
++    @Deprecated
++    public boolean isValid() {
++        return valid();
++    }
++
+     /**
+      * Check that indirection won't cause us to write outside the
+      * malloc'ed space.
+diff --git a/src/com/sun/jna/Native.java b/src/com/sun/jna/Native.java
+index e7c401e..88871eb 100644
+--- a/src/com/sun/jna/Native.java
++++ b/src/com/sun/jna/Native.java
+@@ -204,6 +204,31 @@ public final class Native implements Version {
+      * @param nativeVersion
+      * @return true if nativeVersion describes a version compatible to expectedVersion
+      */
++    // JNA 3.x/4.x API removed in 5.0, kept (ikvm-wasm) for code compiled against it.
++
++    /** @deprecated the last error is always preserved since JNA 5.0; this does nothing. */
++    @Deprecated
++    public static void setPreserveLastError(boolean enable) {
++    }
++
++    /** @deprecated the last error is always preserved since JNA 5.0. */
++    @Deprecated
++    public static boolean getPreserveLastError() {
++        return true;
++    }
++
++    /** @deprecated use {@link Pointer#getByteBuffer(long, long)} */
++    @Deprecated
++    public static ByteBuffer getDirectByteBuffer(long addr, long length) {
++        return new Pointer(addr).getByteBuffer(0, length);
++    }
++
++    /** @deprecated JNA 4.x helper: the major.minor of a major.minor.revision version, as a float. */
++    @Deprecated
++    public static float parseVersion(String v) {
++        return Float.parseFloat(v.substring(0, v.lastIndexOf(".")));
++    }
++
+     static boolean isCompatibleVersion(String expectedVersion, String nativeVersion) {
+         String[] expectedVersionParts = expectedVersion.split("\\.");
+         String[] nativeVersionParts = nativeVersion.split("\\.");
+@@ -252,6 +277,9 @@ public final class Native implements Version {
+         SIZE_T_SIZE = sizeof(TYPE_SIZE_T);
+         BOOL_SIZE = sizeof(TYPE_BOOL);
+         LONG_DOUBLE_SIZE = sizeof(TYPE_LONG_DOUBLE);
++        // JNI_OnLoad can have initialized Pointer (FindClass) before the sizes above were known: set its legacy SIZE
++        // (ikvm-wasm, JNA 3.x/4.x compatibility) again now that they are.
++        Pointer.SIZE = POINTER_SIZE;
+ 
+         // Perform initialization of other JNA classes until *after*
+         // initializing the above final fields
+@@ -263,6 +291,9 @@ public final class Native implements Version {
+             || (Platform.isLinux() && (Platform.isARM() || Platform.isPPC() || Platform.isMIPS() || Platform.isLoongArch()))
+             || Platform.isAIX()
+             || (Platform.isAndroid() && !Platform.isIntel())
++            // wasm32 (ikvm-wasm): 4-byte pointers and long, but int64 and double align to 8. Its 16-byte long double
++            // tells it from i386 (12) and 32-bit ARM (8); os.arch says whatever the JVM reports, not wasm32.
++            || (POINTER_SIZE == 4 && LONG_DOUBLE_SIZE == 16)
+             ? 8 : LONG_SIZE;
+         MAX_PADDING = (Platform.isMac() && Platform.isPPC()) ? 8 : MAX_ALIGNMENT;
+ 
+diff --git a/src/com/sun/jna/Platform.java b/src/com/sun/jna/Platform.java
+index ba5d8ee..314a26a 100644
+--- a/src/com/sun/jna/Platform.java
++++ b/src/com/sun/jna/Platform.java
+@@ -151,6 +151,12 @@ public final class Platform {
+     public static final boolean isLinux() {
+         return osType == LINUX;
+     }
++    /** @deprecated JNA 4.x API removed in 5.0, kept (ikvm-wasm) for code compiled against it; use {@link #isAIX()} */
++    @Deprecated
++    public static final boolean isAix() {
++        return isAIX();
++    }
++
+     public static final boolean isAIX() {
+         return osType == AIX;
+     }
+diff --git a/src/com/sun/jna/Pointer.java b/src/com/sun/jna/Pointer.java
+index 444035f..1cfbdd7 100644
+--- a/src/com/sun/jna/Pointer.java
++++ b/src/com/sun/jna/Pointer.java
+@@ -50,6 +50,14 @@ public class Pointer {
+     /** Convenience constant, same as <code>null</code>. */
+     public static final Pointer NULL = null;
+ 
++    /** Size of a native pointer, in bytes.
++     * @deprecated Removed in JNA 5.0, kept (ikvm-wasm) for code compiled against JNA 3.x/4.x; use
++     * {@link Native#POINTER_SIZE}. Not final: JNI_OnLoad can initialize this class while {@link Native}'s static
++     * initializer has yet to compute POINTER_SIZE, so that initializer sets it again once it has.
++     */
++    @Deprecated
++    public static int SIZE = Native.POINTER_SIZE;
++
+     /** Convenience constant, equivalent to <code>(void*)CONSTANT</code>. */
+     public static final Pointer createConstant(long peer) {
+         return new Opaque(peer);
+@@ -681,6 +689,37 @@ public class Pointer {
+         return Native.getString(this, offset, encoding);
+     }
+ 
++    // JNA 3.x/4.x API removed in 5.0, kept (ikvm-wasm) for code compiled against it: the boolean picked wchar_t*
++    // (true) or char* in the default encoding (false).
++
++    /** @deprecated use {@link #getWideString(long)} or {@link #getString(long)} */
++    @Deprecated
++    public String getString(long offset, boolean wide) {
++        return wide ? getWideString(offset) : getString(offset);
++    }
++
++    /** @deprecated use {@link #setWideString(long, String)} or {@link #setString(long, String)} */
++    @Deprecated
++    public void setString(long offset, String value, boolean wide) {
++        if (wide) {
++            setWideString(offset, value);
++        } else {
++            setString(offset, value);
++        }
++    }
++
++    /** @deprecated use {@link #getWideStringArray(long)} or {@link #getStringArray(long)} */
++    @Deprecated
++    public String[] getStringArray(long offset, boolean wide) {
++        return getStringArray(offset, -1, wide);
++    }
++
++    /** @deprecated use {@link #getWideStringArray(long, int)} or {@link #getStringArray(long, int)} */
++    @Deprecated
++    public String[] getStringArray(long offset, int length, boolean wide) {
++        return getStringArray(offset, length, wide ? NativeString.WIDE_STRING : Native.getDefaultStringEncoding());
++    }
++
+     /** Read a native array of bytes of size <code>arraySize</code> from the
+         given <code>offset</code> from this {@link Pointer}.
+     */
+diff --git a/src/com/sun/jna/Structure.java b/src/com/sun/jna/Structure.java
+index 6a7d0c4..f1f1d52 100644
+--- a/src/com/sun/jna/Structure.java
++++ b/src/com/sun/jna/Structure.java
+@@ -994,9 +994,56 @@ public abstract class Structure {
+         }
+ 
+         // fields.isEmpty() can be true because it is check somewhere else
++        if (fields.isEmpty()) {
++            // ikvm-wasm, for code compiled against JNA 3.x: an order given to setFieldOrder, else (as JNA 3.x did) the
++            // public fields in the order the class declares them
++            List<String> legacy = legacyFieldOrder.get(getClass());
++            if (legacy == null) {
++                legacy = new ArrayList<>();
++                for (Field field : getFieldList()) {
++                    legacy.add(field.getName());
++                }
++            }
++            return Collections.unmodifiableList(legacy);
++        }
+         return Collections.unmodifiableList(fields);
+     }
+ 
++    /** Field orders set with the JNA 3.x {@link #setFieldOrder(String[])}, by class (ikvm-wasm). */
++    private static final Map<Class<?>, List<String>> legacyFieldOrder = new java.util.concurrent.ConcurrentHashMap<>();
++
++    /** Set the field order of this structure's class.
++     * @deprecated JNA 3.x API removed in 4.0, kept (ikvm-wasm) for code compiled against it; override
++     * {@link #getFieldOrder()} or use {@link FieldOrder}.
++     */
++    @Deprecated
++    protected void setFieldOrder(String[] order) {
++        List<String> names = new ArrayList<>(Arrays.asList(order));
++        if (names.equals(legacyFieldOrder.put(getClass(), names))) {
++            return;
++        }
++        // JNA 3.x code calls this from its constructors, after Structure's may have cached the class's order and
++        // layout: drop them so they are worked out again with this order.
++        cacheStructureLock.writeLock().lock();
++        try {
++            fieldOrder.remove(getClass());
++            layoutInfo.remove(getClass());
++            validationMap.remove(getClass());
++        } finally {
++            cacheStructureLock.writeLock().unlock();
++        }
++        layoutChanged();
++    }
++
++    /** Set the type mapper for this structure.
++     * @deprecated JNA 3.x API removed in 4.0, kept (ikvm-wasm) for code compiled against it; pass the mapper to the
++     * constructor.
++     */
++    @Deprecated
++    protected void setTypeMapper(TypeMapper mapper) {
++        initializeTypeMapper(mapper);
++    }
++
+     /** Sort the structure fields according to the given array of names.
+      * @param fields list of fields to be sorted
+      * @param names list of names representing the desired sort order

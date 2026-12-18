@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# build-shaderc.sh - builds shaderc for WASM, with the glslang, SPIRV-Tools and SPIRV-Headers its DEPS file pins, as one
-# archive: the libshaderc that LWJGL's org.lwjgl.util.shaderc binds through function pointers (no JNI of its own).
-# Minecraft 26.2 loads it once a Vulkan loader is there; 26.3 always (renderpearl compiles every shader, GLSL to SPIR-V,
-# for both backends).
+# build-shaderc.sh - builds shaderc for WASM, with the glslang its DEPS file pins, as one archive: the libshaderc that
+# LWJGL's org.lwjgl.util.shaderc binds through function pointers (no JNI of its own). Minecraft 26.2 loads it once a
+# Vulkan loader is there; 26.3 always (renderpearl compiles every shader, GLSL to SPIR-V, for both backends).
 #
 # Outputs in out/<variant>/:
-#   libshaderc.a     shaderc_combined: shaderc, glslang, SPIRV-Tools and its optimizer
+#   libshaderc.a     shaderc and glslang, without SPIRV-Tools: its spv* and spvtools:: references resolve to the one
+#                    copy in the link, libwink_tint.a's (build-wink.sh). Both are built at spirv-tools.env's revisions,
+#                    which have to be the ones shaderc's DEPS names.
 #
 #   build-shaderc.sh [--variant=mt|st] [--shaderc-ref=<tag>] [--output-dir=<dir>] [--tmp-dir=<dir>] [--keep-tmp]
 #
@@ -62,6 +63,18 @@ if [ ! -d "$SHADERC_SRC_DIR/third_party/glslang" ] || [ ! -d "$SHADERC_SRC_DIR/t
     log "Fetching shaderc's dependencies (utils/git-sync-deps)"
     (cd "$SHADERC_SRC_DIR" && python3 utils/git-sync-deps)
 fi
+# shaderc and glslang compile against the SPIRV-Tools headers here and link against Tint's SPIRV-Tools (C++ classes
+# included), so the two must be the same revision.
+# shellcheck source=spirv-tools.env
+. "$SCRIPT_DIR/spirv-tools.env"
+for dep in spirv-tools:$SPIRV_TOOLS_REV spirv-headers:$SPIRV_HEADERS_REV; do
+    have="$(git -C "$SHADERC_SRC_DIR/third_party/${dep%%:*}" rev-parse HEAD)"
+    if [ "$have" != "${dep#*:}" ]; then
+        echo "ERROR: shaderc $SHADERC_REF has ${dep%%:*} $have, but spirv-tools.env (Tint's, the link's only SPIRV-Tools)" \
+            "pins ${dep#*:}: move spirv-tools.env to shaderc's DEPS revisions, which rebuilds Tint (build-wink.sh)" >&2
+        exit 1
+    fi
+done
 
 if [ -n "$TMP_DIR" ]; then
     mkdir -p "$TMP_DIR"
@@ -89,10 +102,25 @@ emcmake cmake -S "$SHADERC_SRC_DIR" -B "$BUILD_DIR" "${CMAKE_GENERATOR[@]}" \
 log "Building shaderc_combined"
 cmake --build "$BUILD_DIR" --target shaderc_combined -j"$(nproc)"
 
-LIB="$(find "$BUILD_DIR" -name 'libshaderc_combined.a' | head -1)"
-[ -n "$LIB" ] || { echo "ERROR: libshaderc_combined.a was not built" >&2; exit 1; }
-mkdir -p "$OUTPUT_DIR"
-cp "$LIB" "$OUTPUT_DIR/libshaderc.a"
+# shaderc_combined less SPIRV-Tools and SPIRV-Tools-opt: shaderc, shaderc_util, glslang and glslang's SPIR-V backend
+# (its libSPIRV.a, not SPIRV-Tools), merged with an MRI script.
+PARTS=(libshaderc/libshaderc.a libshaderc_util/libshaderc_util.a third_party/glslang/glslang/libglslang.a
+    third_party/glslang/SPIRV/libSPIRV.a)
+MRI="$TMP_DIR/libshaderc.mri"
+echo "create $TMP_DIR/libshaderc.a" > "$MRI"
+for part in "${PARTS[@]}"; do
+    [ -f "$BUILD_DIR/$part" ] || { echo "ERROR: $part was not built" >&2; exit 1; }
+    echo "addlib $BUILD_DIR/$part" >> "$MRI"
+done
+printf 'save\nend\n' >> "$MRI"
+emar -M < "$MRI"
 NM="$(dirname "$(command -v emcc)")/../bin/llvm-nm"
 [ -x "$NM" ] || NM=llvm-nm
-log "libshaderc.a: $(du -h "$OUTPUT_DIR/libshaderc.a" | cut -f1), $("$NM" --defined-only --extern-only "$OUTPUT_DIR/libshaderc.a" 2>/dev/null | grep -c ' T shaderc_') shaderc_* functions"
+SPV_DEFS="$("$NM" --defined-only --extern-only "$TMP_DIR/libshaderc.a" 2>/dev/null | awk 'NF==3 && ($3 ~ /^spv[A-Z]/ || $3 ~ /^_ZN8spvtools/)' | wc -l)"
+if [ "$SPV_DEFS" != 0 ]; then
+    echo "ERROR: libshaderc.a defines $SPV_DEFS SPIRV-Tools symbols; shaderc_combined has a part this script does not know" >&2
+    exit 1
+fi
+mkdir -p "$OUTPUT_DIR"
+cp "$TMP_DIR/libshaderc.a" "$OUTPUT_DIR/libshaderc.a"
+log "libshaderc.a: $(du -h "$OUTPUT_DIR/libshaderc.a" | cut -f1), $("$NM" --defined-only --extern-only "$OUTPUT_DIR/libshaderc.a" 2>/dev/null | grep -c ' T shaderc_') shaderc_* functions, SPIRV-Tools $SPIRV_TOOLS_REV from libwink_tint.a"
